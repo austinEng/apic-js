@@ -6,7 +6,7 @@ struct Params {
   origin: vec3f, h: f32,
   gravity: vec3f, dt: f32,
   stride: vec3u, volume: u32,
-  omega: f32, volumeRatio: f32,
+  omega: f32, volumeRatio: f32, cacheBins: u32,
 }
 // Three one-based next pointers, followed by the stable particle ID for this
 // work slot. Only the next pointers are rebuilt every substep.
@@ -22,6 +22,11 @@ struct Particle {
 
 fn cellIndex(c: vec3u) -> u32 {
   return dot(c + 1u, sim.stride);
+}
+
+// A compact copy of the occupancy flags follows the spatial index counter.
+fn maskWord(i: u32) -> u32 {
+  return 13u * sim.volume + 1u + i / 32u;
 }
 
 fn paddedCoord(i: u32) -> vec3u {
@@ -46,3 +51,20 @@ fn stencil(q: vec3f, axis: vec3u) -> Stencil {
 }
 `
 
+// Both the initial scatter and the fused advection pass build exactly the
+// same three lists. The slot is a work index, independent of particle ID.
+export const binning = /* wgsl */ `
+fn insert(slot: u32, a: u32, s: Stencil) {
+  let head = sim.volume + 4u * (a * sim.volume + cellIndex(s.base)) + (slot & 3u);
+  links[slot].next[a] = atomicExchange(&heads[head], slot + 1u);
+}
+
+fn bin(slot: u32, position: vec3f) {
+  let q = (position - sim.origin) / sim.h;
+  let c = min(vec3u(q), sim.size - 1u);
+  atomicStore(&heads[cellIndex(c)], 1u);
+  insert(slot, 0u, stencil(q, vec3u(1, 0, 0)));
+  insert(slot, 1u, stencil(q, vec3u(0, 1, 0)));
+  insert(slot, 2u, stencil(q, vec3u(0, 0, 1)));
+}
+`

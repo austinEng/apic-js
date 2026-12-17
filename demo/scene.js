@@ -6,6 +6,7 @@ export function damBreak(density) {
     origin: [-0.8, -0.5, -0.5],
     size: [1.6, 1, 1].map(length => Math.ceil(length / cellSize)),
     cellSize,
+    cacheBins: true,
     particleVolume: spacing ** 3,
     particles: {
       min: [-0.6, -0.4, -0.4],

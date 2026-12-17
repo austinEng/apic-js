@@ -36,6 +36,9 @@ export interface SimulationOptions {
   gravity?: Vec3
   /** Rest volume per marker in world units cubed. Zero disables density correction (default). */
   particleVolume?: number
+  /** Build the next substep's bins during advection. Use reset() for all external
+   * position changes when enabled. Defaults to false for writable GPU buffers. */
+  cacheBins?: boolean
   /** Red-black SOR sweeps per substep. Defaults to 100. */
   solverIterations?: number
 }
@@ -48,7 +51,7 @@ export interface StepOptions {
 export interface GridSnapshot {
   /** Lower MAC face velocities and a three-bit validity mask, four floats per cell. */
   velocity: Float32Array
-  /** Pressure scaled by dt / (density * cellSize). */
+  /** Pressure scaled by dt / (referenceDensity * cellSize). */
   pressure: Float32Array
   fluid: Uint8Array
   /** X, Y and Z strides in cells, including a one-cell halo. */

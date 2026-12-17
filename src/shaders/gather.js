@@ -1,4 +1,4 @@
-import { common } from './common.js'
+import { binning, common } from './common.js'
 
 // Differentiate the same trilinear interpolant used for the value. Unlike
 // inverting the moment matrix, this stays defined at integer coordinates.
@@ -6,7 +6,9 @@ export const gather = common + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> field: array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> markers: array<Particle>;
 @group(0) @binding(3) var<storage, read> cells: array<u32>;
-@group(0) @binding(4) var<storage, read> links: array<BinLink>;
+@group(0) @binding(4) var<storage, read_write> links: array<BinLink>;
+@group(0) @binding(5) var<storage, read_write> heads: array<atomic<u32>>;
+` + binning + /* wgsl */ `
 
 fn sampleRow(q: vec3f, axis: vec3u, a: u32) -> vec4f {
   let s = stencil(q, axis);
@@ -75,15 +77,24 @@ fn advect(x: vec3f, velocity: vec3f, radius: f32) -> vec3f {
 fn moveParticles(@builtin(global_invocation_id) gid: vec3u) {
   if (gid.x >= sim.count) { return; }
   // Nearby invocations sample nearby faces. Public marker order stays fixed.
-  moveMarker(links[gid.x].particle);
+  moveMarker(links[gid.x].particle, gid.x);
+}
+
+// The next reduction will rebuild the spatial order. Link particles by ID
+// so it can overwrite the old permutation without reading it concurrently.
+@compute @workgroup_size(256)
+fn moveBeforeReindex(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= sim.count) { return; }
+  let id = links[gid.x].particle;
+  moveMarker(id, id);
 }
 
 @compute @workgroup_size(256)
 fn moveInOrder(@builtin(global_invocation_id) gid: vec3u) {
-  if (gid.x < sim.count) { moveMarker(gid.x); }
+  if (gid.x < sim.count) { moveMarker(gid.x, gid.x); }
 }
 
-fn moveMarker(id: u32) {
+fn moveMarker(id: u32, slot: u32) {
   let x = markers[id].position;
   let radius = markers[id].radius;
   let q = (x - sim.origin) / sim.h;
@@ -97,6 +108,7 @@ fn moveMarker(id: u32) {
     next = advect(x, vec3f(u.w, v.w, w.w), radius);
   }
   markers[id] = Particle(next, radius, u, v, w);
+  if (sim.cacheBins != 0u) { bin(slot, next); }
 }
 `
 

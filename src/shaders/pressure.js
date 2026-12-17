@@ -3,18 +3,37 @@ import { common } from './common.js'
 export const pressure = common + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> cells: array<u32>;
 @group(0) @binding(2) var<storage, read_write> velocity: array<vec4f>;
-@group(0) @binding(3) var<storage, read_write> equation: array<vec2f>;
+// One float32 right-hand side and six packed, symmetric face weights.
+// Only storage uses half precision. No shader-f16 device feature is needed.
+struct Row { rhs: f32, x: u32, y: u32, z: u32 }
+@group(0) @binding(3) var<storage, read_write> equation: array<Row>;
 @group(0) @binding(4) var<storage, read_write> p: array<f32>;
 @group(0) @binding(5) var<storage, read> faceMass: array<vec4f>;
+@group(0) @binding(6) var<storage, read> heads: array<u32>;
+
+// Weight squared velocity corrections by the mass deposited on each
+// face during transfer. A quarter-marker floor regularizes barely sampled
+// faces, including an isolated drop grazing a wall. Keep the reciprocal
+// representable as a normal half and round identically in both passes.
+fn inverseMass(mass: vec3f) -> vec3f {
+  let scale = select(1.0, sim.volumeRatio, sim.volumeRatio > 0.0);
+  let relative = max(mass, vec3f(0.25)) * scale;
+  return quantizeToF16(1.0 / clamp(relative, vec3f(0.001), vec3f(16384)));
+}
+
+// Adjacent interior X cells have opposite colors. Padding separates rows,
+// so halving the linear index is unique within each color even on odd grids.
+fn rowIndex(i: u32, color: u32) -> u32 {
+  return color * (sim.volume / 2u) + i / 2u;
+}
 
 // Average the six staggered mass samples to estimate density at the center.
 // A positive source asks the projection to expand a compressed region.
 // The pressure equation uses h * divergence, in velocity units.
-fn densitySource(i: u32, c: vec3u) -> f32 {
+fn densitySource(i: u32, c: vec3u, mass: vec3f) -> f32 {
   if (sim.volumeRatio == 0.0 || sim.dt == 0.0) { return 0.0; }
   let s = sim.stride;
-  let hi = vec3f(faceMass[i+1u].x, faceMass[i+s.y].y, faceMass[i+s.z].z);
-  let ratio = dot(faceMass[i].xyz + hi, vec3f(sim.volumeRatio / 6.0));
+  let ratio = dot(mass, vec3f(sim.volumeRatio / 6.0));
   // Ignore small fluctuations from sampling a regular lattice on the MAC grid.
   let error = ratio - clamp(ratio, 0.96, 1.04);
   if (error < 0.0) {
@@ -37,19 +56,23 @@ fn buildSystem(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.x;
   if (i >= sim.volume) { return; }
   p[i] = 0;
-  if (cells[i] == 0u) {
-    equation[i] = vec2f(0);
-    return;
-  }
+  if (cells[i] == 0u) { return; } // Includes the halo.
   let c = paddedCoord(i);
+  // paddedCoord adds one on each axis, flipping the checkerboard color.
+  let j = rowIndex(i, (c.x + c.y + c.z + 1u) & 1u);
   let s = sim.stride;
+  let loMass = faceMass[i].xyz;
+  let hiMass = vec3f(faceMass[i+1u].x, faceMass[i+s.y].y, faceMass[i+s.z].z);
   let hi = vec3f(velocity[i+1u].x, velocity[i+s.y].y, velocity[i+s.z].z);
-  let rhs = dot(velocity[i].xyz - hi, vec3f(1)) + densitySource(i, c);
-  // Pressure is scaled by dt/(rho*h), so the matrix is dimensionless.
-  // Solid neighbors remove a diagonal term; air has Dirichlet pressure 0.
-  let neighbors = vec3f(c > vec3u(1)) + vec3f(c < sim.size);
-  let inv = 1.0 / dot(neighbors, vec3f(1));
-  equation[i] = vec2f(rhs * inv, inv);
+  let rhs = dot(velocity[i].xyz - hi, vec3f(1)) + densitySource(i, c, loMass + hiMass);
+  // D M^-1 D^T p = target - D v. Air has zero pressure. A solid face
+  // contributes neither a neighbor nor a term on the diagonal.
+  let minus = inverseMass(loMass) * vec3f(c > vec3u(1));
+  let plus = inverseMass(hiMass) * vec3f(c < sim.size);
+  equation[j] = Row(rhs,
+    pack2x16float(vec2f(minus.x, plus.x)),
+    pack2x16float(vec2f(minus.y, plus.y)),
+    pack2x16float(vec2f(minus.z, plus.z)));
 }
 
 // A color only reads the opposite color. Dispatch boundaries synchronize
@@ -59,17 +82,27 @@ fn relax(gid: vec3u, color: u32) {
   let c = vec3u(x, gid.yz);
   if (any(c >= sim.size)) { return; }
   let i = cellIndex(c);
-  let row = equation[i];
-  if (row.y == 0.0) { return; }
+  // Test one bit before fetching the 16-byte row on every sweep. Air
+  // rows share storage with the earlier transfer and are never initialized.
+  if ((heads[maskWord(i)] & (1u << (i & 31u))) == 0u) { return; }
+  let row = equation[rowIndex(i, color)];
   let s = sim.stride;
-  let sum = p[i-1u] + p[i+1u] + p[i-s.y] + p[i+s.y] + p[i-s.z] + p[i+s.z];
+  let wx = unpack2x16float(row.x);
+  let wy = unpack2x16float(row.y);
+  let wz = unpack2x16float(row.z);
+  let minus = vec3f(wx.x, wy.x, wz.x);
+  let plus = vec3f(wx.y, wy.y, wz.y);
+  let lower = vec3f(p[i-1u], p[i-s.y], p[i-s.z]);
+  let upper = vec3f(p[i+1u], p[i+s.y], p[i+s.z]);
+  let diagonal = dot(minus + plus, vec3f(1));
+  let sum = dot(minus, lower) + dot(plus, upper);
   let old = p[i];
-  p[i] = old + sim.omega * (row.x + row.y * sum - old);
+  p[i] = old + sim.omega * ((row.rhs + sum) / diagonal - old);
 }
 
-@compute @workgroup_size(8, 4, 4)
+@compute @workgroup_size(16, 4, 2)
 fn red(@builtin(global_invocation_id) gid: vec3u) { relax(gid, 0u); }
-@compute @workgroup_size(8, 4, 4)
+@compute @workgroup_size(16, 4, 2)
 fn black(@builtin(global_invocation_id) gid: vec3u) { relax(gid, 1u); }
 
 @compute @workgroup_size(128)
@@ -80,7 +113,7 @@ fn project(@builtin(global_invocation_id) gid: vec3u) {
   if (!inside(c)) { return; }
   let s = sim.stride;
   let lower = vec3f(p[i-1u], p[i-s.y], p[i-s.z]);
-  let v = velocity[i].xyz - (vec3f(p[i]) - lower);
+  let v = velocity[i].xyz - inverseMass(faceMass[i].xyz) * (vec3f(p[i]) - lower);
   let wall = c == vec3u(1);
   let adjacent = vec3u(cells[i-1u], cells[i-s.y], cells[i-s.z]);
   let known = adjacent | vec3u(cells[i]);

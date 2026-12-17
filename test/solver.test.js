@@ -111,6 +111,81 @@ test('pressure removes divergence and all six walls have zero normal flux', asyn
   }
 })
 
+test('pressure uses the same face masses on both sides of a cell boundary', async t => {
+  // Two liquid cells in air. One unit mass moves toward three at rest.
+  // X-face masses are 1/2, 2 and 3/2, velocities are 1, 1/4 and 0.
+  const particles = packParticles([
+    { position: [1.5, 1.5, 1.5], velocity: [1, 0, 0] },
+    ...Array.from({ length: 3 }, () => ({ position: [2.5, 1.5, 1.5] }))
+  ])
+  const sim = await setup(t, { size: [5, 3, 3], cellSize: 1, particles })
+  sim.step(0)
+  const grid = await sim.readGrid()
+  const i = dot([2, 2, 2], grid.stride)
+  // Solve the two rows directly. Each cell has five faces open to air
+  // and one shared face. Allow for rounding the weights to binary16.
+  const a = 5 * 2 + 0.5, b = 5 * (2 / 3) + 0.5
+  const det = a * b - 0.25
+  const left = (0.75 * b + 0.25 * 0.5) / det
+  const right = (0.25 * a + 0.75 * 0.5) / det
+  close(grid.pressure[i], left, 5e-5)
+  close(grid.pressure[i+1], right, 5e-5)
+  close(grid.velocity[4*i], 1 - 2 * left, 5e-5)
+  close(grid.velocity[4*(i+1)], 0.25 + 0.5 * (left - right), 5e-5)
+  close(grid.velocity[4*(i+2)], (2 / 3) * right, 5e-5)
+  close(divergence(grid, 1), 0)
+})
+
+test('sparse pressure rows survive mask word boundaries and changing occupancy', async t => {
+  // Alternate isolated wet cells across two 32-bit words on an odd grid.
+  // Each has unit compression and six faces with mass 1/2, so p = 1/12.
+  const row = offset => packParticles(Array.from({ length: 32 }, (_, i) => ({
+    position: [1.5 + 2 * i + offset, 1.5, 1.5],
+    affine: [[-1, 0, 0], [0, 0, 0], [0, 0, 0]]
+  })))
+  const sim = await setup(t, { size: [67, 3, 3], cellSize: 1, particles: row(0), cacheBins: true })
+  for (const offset of [0, 1]) {
+    if (offset) sim.reset(row(offset))
+    sim.step(0)
+    const { pressure, stride } = await sim.readGrid()
+    for (let x = 1; x <= 64; ++x) {
+      const wet = (x - 1) % 2 === offset
+      close(pressure[dot([x+1, 2, 2], stride)], wet ? 1 / 12 : 0)
+    }
+  }
+})
+
+test('projecting unevenly sampled liquid cannot accelerate a dense cluster for free', async t => {
+  // A single descending marker and 31 stationary ones near the opposite
+  // face. The uniform-mass projection raised kinetic energy from 0.5 to 0.71.
+  const particles = packParticles(Array.from({ length: 32 }, (_, i) => ({
+    position: [1.5 + (i % 8 - 3.5) / 9, i === 0 ? 1.996 : 1.004, 1.5 + (Math.floor(i / 8) - 1.5) / 5],
+    velocity: [0, i === 0 ? -1 : 0, 0]
+  })))
+  for (const particleVolume of [0, 1 / 32]) {
+    const sim = await setup(t, {
+      size: [3, 3, 3], cellSize: 1, particles, gravity: [0, 0, 0], particleVolume
+    })
+    sim.step(0) // Fixed positions, no gravity or density feedback.
+    const data = await sim.readParticles()
+    let energy = 0
+    for (let i = 0; i < data.length; i += 16) {
+      for (const a of axes) {
+        const row = i + 4 * (a + 1)
+        energy += 0.5 * data[row+3] ** 2
+        // The second moment of a linear stencil is f(1-f) in grid units.
+        for (const d of axes) {
+          const q = data[i+d] - (a === d ? 0 : 0.5)
+          const f = q - Math.floor(q)
+          energy += 0.5 * data[row+d] ** 2 * f * (1 - f)
+        }
+      }
+    }
+    assert.ok(energy <= 0.5, `APIC kinetic energy grew to ${energy}`)
+    close(divergence(await sim.readGrid(), 1), 0)
+  }
+})
+
 test('free fall, gravity changes, substeps, reset and disposal', async t => {
   const particles = packParticles([{ position: [4.3, 5.1, 3.7], radius: 0.1 }])
   const sim = await setup(t, { size: [8, 8, 8], cellSize: 1, particles })
@@ -195,6 +270,7 @@ test('invalid grid, device limits and out-of-bounds inputs fail before submittin
     [{ gravity: [0, -1e50, 0] }, /gravity/],
     [{ particleVolume: -1 }, /particleVolume/],
     [{ particleVolume: Infinity }, /particleVolume/],
+    [{ cacheBins: 1 }, /cacheBins/],
     [{ solverIterations: 3.5 }, /solverIterations/]
   ]) await assert.rejects(createSimulation(device, { ...scene, ...overrides }), reason)
   const sim = await setup(t, scene)
@@ -321,6 +397,29 @@ test('dam-break bulk volume stays near the seeded volume after the waves return'
   assert.ok(Math.abs(1 - ratio) < 0.08)
 })
 
+test('cached bins follow moving markers while readGrid keeps pre-advection occupancy', async t => {
+  const box = { min: [4.125, 2.125, 2.125], max: [8, 6, 5], spacing: 0.5, velocity: [1, 0, 0] }
+  const sim = await setup(t, {
+    size: [21, 9, 7], cellSize: 1, particles: box, gravity: [0, 0, 0], cacheBins: true
+  })
+  for (const start of [4.125, 2.125]) {
+    if (start !== box.min[0]) sim.reset({ ...box, min: [start, 2.125, 2.125], max: [start + 3.875, 6, 5] })
+    for (const n of [5, 10, 15, 20]) {
+      sim.step(2.5, { substeps: 5 })
+      const grid = await sim.readGrid()
+      const position = start + (n - 1) * 0.5
+      const first = Math.floor(position), last = Math.floor(position + 3.5)
+      for (let x = 0; x < sim.size[0]; x++) {
+        const i = dot([x+1, 4, 4], grid.stride)
+        assert.equal(grid.fluid[i], Number(x >= first && x <= last))
+      }
+      const data = await sim.readParticles()
+      close(data[0], start + 0.5 * n)
+      close(data[7], 1)
+    }
+  }
+})
+
 test('spatial indexing preserves every marker across reindexing, substeps and reset', async t => {
   // An odd grid, a partial final workgroup, empty bins, and a long chain in
   // one bin exercise the complete permutation, including its last entry.
@@ -330,13 +429,19 @@ test('spatial indexing preserves every marker across reindexing, substeps and re
     radius: (i + 1) * 1e-6
   }))
   const seed = packParticles(markers)
-  const sim = await setup(t, {
-    size: [27, 19, 17], cellSize: 1, gravity: [0, -1, 0], particles: seed
-  })
+  const shuffled = packParticles(markers.reverse())
+  for (const cacheBins of [false, true]) {
+    const sim = await setup(t, {
+      size: [27, 19, 17], cellSize: 1, gravity: [0, -1, 0], particles: seed, cacheBins
+    })
+    await check(sim, seed)
+    sim.reset(shuffled)
+    await check(sim, shuffled)
+  }
 
   // All markers should move exactly once per substep with identical gravity.
   // The unique clearance tags and original positions must stay in input order.
-  async function check(initial) {
+  async function check(sim, initial) {
     const dt = 1 / 128
     for (let batch = 1; batch <= 4; ++batch) {
       sim.step(5 * dt, { substeps: 5 })
@@ -352,8 +457,4 @@ test('spatial indexing preserves every marker across reindexing, substeps and re
       }
     }
   }
-  await check(seed)
-  const shuffled = packParticles(markers.reverse())
-  sim.reset(shuffled)
-  await check(shuffled)
 })

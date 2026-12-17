@@ -1,4 +1,4 @@
-import { common } from './common.js'
+import { binning, common } from './common.js'
 
 // Each component has its own staggered lattice. Bin by lower stencil corner,
 // so four lanes can sum contributions to the same eight faces in float32.
@@ -6,7 +6,7 @@ import { common } from './common.js'
 export const scatter = common + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> markers: array<Particle>;
 // The first volume words mark fluid cells. Each staggered bin then has
-// four 1-based list heads. The last word counts slots in the new work order.
+// four 1-based list heads. The permutation counter and occupancy mask follow.
 @group(0) @binding(2) var<storage, read_write> heads: array<atomic<u32>>;
 @group(0) @binding(3) var<storage, read_write> links: array<BinLink>;
 
@@ -17,31 +17,19 @@ struct Contributions {
 @group(0) @binding(4) var<storage, read_write> bins: array<Contributions>;
 @group(0) @binding(5) var<storage, read_write> velocity: array<vec4f>;
 @group(0) @binding(6) var<storage, read_write> faceMass: array<vec4f>;
-
-fn insert(slot: u32, a: u32, s: Stencil) {
-  let head = sim.volume + 4u * (a * sim.volume + cellIndex(s.base)) + (slot & 3u);
-  links[slot].next[a] = atomicExchange(&heads[head], slot + 1u);
-}
-
-fn bin(slot: u32, id: u32) {
-  let q = (markers[id].position - sim.origin) / sim.h;
-  let c = min(vec3u(q), sim.size - 1u);
-  atomicStore(&heads[cellIndex(c)], 1u);
-  insert(slot, 0u, stencil(q, vec3u(1, 0, 0)));
-  insert(slot, 1u, stencil(q, vec3u(0, 1, 0)));
-  insert(slot, 2u, stencil(q, vec3u(0, 0, 1)));
-}
+@group(0) @binding(7) var<storage, read_write> cells: array<u32>;
+` + binning + /* wgsl */ `
 
 @compute @workgroup_size(256)
 fn binInOrder(@builtin(global_invocation_id) gid: vec3u) {
   if (gid.x >= sim.count) { return; }
-  bin(gid.x, gid.x);
+  bin(gid.x, markers[gid.x].position);
 }
 
 @compute @workgroup_size(256)
 fn binParticles(@builtin(global_invocation_id) gid: vec3u) {
   if (gid.x >= sim.count) { return; }
-  bin(gid.x, links[gid.x].particle);
+  bin(gid.x, markers[links[gid.x].particle].position);
 }
 
 var<workgroup> partial: array<Contributions, 128>;
@@ -79,7 +67,7 @@ fn reduceBin(gid: vec3u, lane: u32, indexed: bool, rebuild: bool) {
     while (head != 0u) {
       let slot = head - 1u;
       head = links[slot].next[a];
-      // When rebuilding, binInOrder made slots equal to IDs. No workgroup
+      // Rebuilds use particle IDs as slots. No workgroup
       // reads the particle field while other groups are overwriting it.
       var id = slot;
       if (indexed) { id = links[slot].particle; }
@@ -160,6 +148,10 @@ fn collect(i: u32) -> vec2f {
 fn normalizeGrid(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.x;
   if (i >= sim.volume) { return; }
+  // Keep occupancy for this grid separate from the next substep's lists.
+  let wet = atomicLoad(&heads[i]);
+  cells[i] = wet;
+  if (wet != 0u) { atomicOr(&heads[maskWord(i)], 1u << (i & 31u)); }
   let c = paddedCoord(i);
   if (!inside(c)) {
     // Only fluid-adjacent faces seed extrapolation. The high wall
@@ -169,7 +161,7 @@ fn normalizeGrid(@builtin(global_invocation_id) gid: vec3u) {
     if (all(c > vec3u(0)) && dot(high, vec3u(1)) == 1u) {
       let neighbor = i - dot(high, sim.stride);
       mask = atomicLoad(&heads[neighbor]) * dot(high, vec3u(1, 2, 4));
-      if (sim.volumeRatio > 0.0 && mask != 0u) {
+      if (mask != 0u) {
         // Only the normal component of a high-wall halo face is read.
         let axis = dot(high, vec3u(0, 1, 2));
         faceMass[i] = vec4f(2.0 * collect(i + axis * sim.volume).x);
@@ -181,8 +173,9 @@ fn normalizeGrid(@builtin(global_invocation_id) gid: vec3u) {
   // An air face is overwritten by extrapolation. Beyond that band the
   // original transfer has no support and only the body force remains.
   let s = sim.stride;
-  if ((atomicLoad(&heads[i]) | atomicLoad(&heads[i-1u]) |
+  if ((wet | atomicLoad(&heads[i-1u]) |
        atomicLoad(&heads[i-s.y]) | atomicLoad(&heads[i-s.z])) == 0u) {
+    faceMass[i] = vec4f(0);
     velocity[i] = vec4f(select(vec3f(0), sim.gravity * sim.dt, c > vec3u(1)), 0);
     return;
   }
@@ -190,11 +183,9 @@ fn normalizeGrid(@builtin(global_invocation_id) gid: vec3u) {
   let y = collect(i + sim.volume);
   let z = collect(i + 2u * sim.volume);
   let mass = vec3f(x.x, y.x, z.x);
-  if (sim.volumeRatio > 0.0) {
-    // A wall truncates the normal basis function to half its support.
-    // Mirror the missing half for density estimation only.
-    faceMass[i] = vec4f(select(mass, 2.0 * mass, c == vec3u(1)), 0);
-  }
+  // A wall truncates the normal basis function to half its support. Mirror
+  // that half for density estimates. The pressure solve excludes solid faces.
+  faceMass[i] = vec4f(select(mass, 2.0 * mass, c == vec3u(1)), 0);
   let v = vec3f(x.y, y.y, z.y) / max(mass, vec3f(1e-20));
   // The outside halo supplies high wall faces. Lower wall faces live in
   // the first interior cells. A static free-slip wall has no normal flux.

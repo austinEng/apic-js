@@ -1,6 +1,6 @@
 import { checkVector, PARTICLE_STRIDE } from './particles.js'
 import { prepareSeed, uploadSeed } from './seed.js'
-import { createSolver } from './solver.js'
+import { createSolver, pressureDispatch } from './solver.js'
 
 function integer(value, name, min = 1) {
   if (!Number.isSafeInteger(value) || value < min) throw new RangeError(`${name} must be an integer ≥ ${min}`)
@@ -32,7 +32,8 @@ function validateParticles(seed, { origin, max, count }) {
 
 function configuration(device, options, seed) {
   const { size, cellSize, origin = [0, 0, 0], gravity = [0, -9.81, 0],
-    solverIterations = 100, particleVolume = 0 } = options
+    solverIterations = 100, particleVolume = 0, cacheBins = false } = options
+  if (typeof cacheBins !== 'boolean') throw new TypeError('cacheBins must be a boolean')
   checkVector(size, 'size')
   checkVector(origin, 'origin')
   checkVector(gravity, 'gravity')
@@ -54,7 +55,7 @@ function configuration(device, options, seed) {
   const stride = [1, nx + 2, (nx + 2) * (ny + 2)]
   const limit = device.limits.maxComputeWorkgroupsPerDimension
   if (Math.ceil(count / 256) > limit || Math.ceil(volume / 32) > limit ||
-      size.some((n, i) => Math.ceil(n / (i === 0 ? 16 : 4)) > limit)) {
+      pressureDispatch(size).some(n => n > limit)) {
     throw new RangeError('Grid or particle dispatch exceeds the device limit')
   }
   const min = Array.from(origin, Math.fround)
@@ -64,7 +65,7 @@ function configuration(device, options, seed) {
   }
   const config = {
     size: Array.from(size), origin: min, cellSize: h, max,
-    gravity: Array.from(gravity), count, volume, stride, solverIterations, volumeRatio
+    gravity: Array.from(gravity), count, volume, stride, solverIterations, volumeRatio, cacheBins
   }
   validateParticles(seed, config)
   return config
@@ -83,6 +84,7 @@ function uniforms(config) {
   const diameter = Math.min(96, Math.max(...size))
   data[16] = 2 / (1 + Math.sin(Math.PI / diameter))
   data[17] = config.volumeRatio
+  ints[18] = Number(config.cacheBins)
   return data
 }
 
@@ -110,12 +112,14 @@ function allocate(device, c, buffers) {
   const specs = {
     params: [80, UNIFORM | COPY_DST],
     particles: [count * PARTICLE_STRIDE * 4, STORAGE | COPY_DST | COPY_SRC | VERTEX],
-    heads: [52 * volume + 4, STORAGE | COPY_DST | COPY_SRC],
+    // Occupancy, 12 list heads per cell, permutation counter, then one
+    // bit per cell for the pressure sweeps. A single clear resets them all.
+    heads: [52 * volume + 4 + 4 * Math.ceil(volume / 32), STORAGE | COPY_DST],
     links: [16 * count, STORAGE],
     bins: [3 * 64 * volume, STORAGE],
     velocity: [16 * volume, STORAGE | COPY_SRC],
     scratch: [16 * volume, STORAGE],
-    equation: [8 * volume, STORAGE],
+    cells: [4 * volume, STORAGE | COPY_SRC],
     pressure: [4 * volume, STORAGE | COPY_SRC]
   }
   for (const [name, [size, usage]] of Object.entries(specs)) {
@@ -212,12 +216,12 @@ export async function createSimulation(device, options) {
 
     async readGrid() {
       checkAlive()
-      const [velocity, pressure, heads] = await Promise.all([
+      const [velocity, pressure, cells] = await Promise.all([
         readBuffer(device, buffers.velocity, Float32Array),
         readBuffer(device, buffers.pressure, Float32Array),
-        readBuffer(device, buffers.heads, Uint32Array, config.volume * 4)
+        readBuffer(device, buffers.cells, Uint32Array)
       ])
-      const fluid = new Uint8Array(heads)
+      const fluid = new Uint8Array(cells)
       return { velocity, pressure, fluid, stride: [...config.stride] }
     },
 
