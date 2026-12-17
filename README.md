@@ -6,6 +6,8 @@ The ES modules in `src/` have no runtime dependencies or DOM access. The browser
 
 ## Run the demo
 
+[Open the live dam break](https://austineng.github.io/apic-js/demo/) in a WebGPU browser. To run it locally, use
+
 ```sh
 npm start
 ```
