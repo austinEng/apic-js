@@ -1,0 +1,28 @@
+{
+  "name": "apic-js",
+  "version": "0.1.0",
+  "description": "Three-dimensional affine particle-in-cell fluids on WebGPU",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.js"
+    }
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "start": "node demo/server.js",
+    "test": "node --test --test-force-exit test/*.test.js",
+    "bench": "node test/benchmark.js"
+  },
+  "devDependencies": {
+    "webgpu": "0.2.12"
+  },
+  "dependencies": {
+    "@webgpu/types": "^0.1.74"
+  }
+}

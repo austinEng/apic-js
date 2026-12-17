@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>APIC · WebGPU fluid simulation</title>
+  <link rel="icon" href="./mark.svg">
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./main.js"></script>
+</head>
+<body>
+  <canvas aria-label="Three-dimensional dam break. Drag to orbit, scroll or pinch to zoom."></canvas>
+  <header>
+    <div class="brand"><img src="./mark.svg" alt="" width="32" height="32"><h1>APIC</h1><span>WebGPU</span></div>
+    <div id="stats" hidden><span><b id="count"></b> particles</span><span id="fps"></span></div>
+  </header>
+  <div id="status" role="status">
+    <div class="loader"><i></i><i></i><i></i></div>
+    <strong id="title">Preparing simulation</strong>
+    <span id="detail"></span>
+  </div>
+  <div id="controls" role="group" aria-label="Simulation controls" hidden>
+    <button id="restart" title="Restart (R)" aria-label="Restart">
+      <svg viewBox="0 0 24 24"><path d="M4 11a8 8 0 1 1 2 6M4 5v6h6"/></svg>
+    </button>
+    <button id="play" aria-label="Pause" title="Pause (Space)">
+      <svg viewBox="0 0 24 24" class="pause"><path d="M8.5 6v12m7-12v12" stroke-width="3.5"/></svg>
+      <svg viewBox="0 0 24 24" class="resume"><path d="m8 5 11 7-11 7Z" fill="currentColor"/></svg>
+    </button>
+    <button id="step" aria-label="Step one frame" title="Step one frame (Right arrow)">
+      <svg viewBox="0 0 24 24"><path d="m5 6 9 6-9 6z" fill="currentColor"/><path d="M18 6v12"/></svg>
+    </button>
+    <div class="setting">
+      <label for="density">Density</label>
+      <select id="density" title="Changing density restarts the scene"></select>
+    </div>
+    <div class="setting">
+      <label for="iterations">Solver steps</label>
+      <input id="iterations" type="number" min="1" max="500" value="100" inputmode="numeric">
+    </div>
+  </div>
+</body>
+</html>
+

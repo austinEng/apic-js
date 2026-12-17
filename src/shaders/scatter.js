@@ -1,0 +1,118 @@
+import { common } from './common.js'
+
+// Each component has its own staggered lattice. Bin by lower stencil corner,
+// so one invocation can sum all contributions to the same eight faces in
+// float32. The next dispatch combines neighboring bins without float atomics.
+export const scatter = common + /* wgsl */ `
+@group(0) @binding(1) var<storage, read> markers: array<Particle>;
+// Each cell stores three 1-based list heads and an occupancy bit.
+@group(0) @binding(2) var<storage, read_write> heads: array<atomic<u32>>;
+@group(0) @binding(3) var<storage, read_write> links: array<u32>;
+
+struct Contributions {
+  massLow: vec4f, massHigh: vec4f,
+  momentumLow: vec4f, momentumHigh: vec4f,
+}
+@group(0) @binding(4) var<storage, read_write> bins: array<Contributions>;
+@group(0) @binding(5) var<storage, read_write> velocity: array<vec4f>;
+
+fn insert(id: u32, a: u32, s: Stencil) {
+  let head = 4u * cellIndex(s.base) + a;
+  links[3u * id + a] = atomicExchange(&heads[head], id + 1u);
+}
+
+@compute @workgroup_size(128)
+fn binParticles(@builtin(global_invocation_id) gid: vec3u) {
+  let id = gid.x;
+  if (id >= sim.count) { return; }
+  let q = (markers[id].position - sim.origin) / sim.h;
+  let c = min(vec3u(q), sim.size - 1u);
+  atomicStore(&heads[4u * cellIndex(c) + 3u], 1u);
+  insert(id, 0u, stencil(q, vec3u(1, 0, 0)));
+  insert(id, 1u, stencil(q, vec3u(0, 1, 0)));
+  insert(id, 2u, stencil(q, vec3u(0, 0, 1)));
+}
+
+@compute @workgroup_size(64)
+fn sumBins(@builtin(global_invocation_id) gid: vec3u) {
+  // Group adjacent invocations by component to keep the particle load uniform.
+  let a = gid.x / sim.volume;
+  if (a >= 3u) { return; }
+  let i = gid.x - a * sim.volume;
+  let index = a * sim.volume + i;
+  var head = atomicLoad(&heads[4u * i + a]);
+  var sum: Contributions;
+  if (head != 0u) {
+    let axis = vec3u(vec3u(a) == vec3u(0, 1, 2));
+    let base = vec3f(paddedCoord(i) - 1u) + 0.5 * vec3f(vec3u(1) - axis);
+    while (head != 0u) {
+      let id = head - 1u;
+      head = links[3u * id + a];
+      let q = (markers[id].position - sim.origin) / sim.h;
+      let t = clamp(q - base, vec3f(0), vec3f(1));
+      let xy = vec4f(1.0-t.x, t.x, 1.0-t.x, t.x) * vec4f(1.0-t.y, 1.0-t.y, t.y, t.y);
+      let lo = xy * (1.0 - t.z);
+      let hi = xy * t.z;
+      var row: vec4f;
+      switch a {
+        case 0u: { row = markers[id].u; }
+        case 1u: { row = markers[id].v; }
+        default: { row = markers[id].w; }
+      }
+      // APIC: v_p[a] + C_p[a] dot (x_face - x_p). The clamped transverse
+      // stencil is constant outside the first and last face centers.
+      let slope = row.xyz * sim.h;
+      let v0 = row.w - dot(slope, t);
+      let v = v0 + vec4f(0, slope.x, slope.y, slope.x + slope.y);
+      sum.massLow += lo;
+      sum.massHigh += hi;
+      sum.momentumLow += lo * v;
+      sum.momentumHigh += hi * (v + slope.z);
+    }
+  }
+  bins[index] = sum;
+}
+
+// Each lane of a partial sum represents a different XY corner.
+fn collect(i: u32) -> vec2f {
+  let y = sim.stride.y;
+  let j = i - sim.stride.z;
+  let mass = bins[i].massLow.x + bins[i-1u].massLow.y +
+             bins[i-y].massLow.z + bins[i-y-1u].massLow.w +
+             bins[j].massHigh.x + bins[j-1u].massHigh.y +
+             bins[j-y].massHigh.z + bins[j-y-1u].massHigh.w;
+  let momentum = bins[i].momentumLow.x + bins[i-1u].momentumLow.y +
+                 bins[i-y].momentumLow.z + bins[i-y-1u].momentumLow.w +
+                 bins[j].momentumHigh.x + bins[j-1u].momentumHigh.y +
+                 bins[j-y].momentumHigh.z + bins[j-y-1u].momentumHigh.w;
+  return vec2f(mass, momentum);
+}
+
+@compute @workgroup_size(128)
+fn normalizeGrid(@builtin(global_invocation_id) gid: vec3u) {
+  let i = gid.x;
+  if (i >= sim.volume) { return; }
+  let c = paddedCoord(i);
+  if (!inside(c)) {
+    // Only fluid-adjacent faces seed extrapolation. The high wall
+    // lives in the halo, so mark its fluid contacts explicitly.
+    let high = vec3u(c == sim.size + 1u);
+    var mask = 0u;
+    if (all(c > vec3u(0)) && dot(high, vec3u(1)) == 1u) {
+      let neighbor = i - dot(high, sim.stride);
+      mask = atomicLoad(&heads[4u * neighbor + 3u]) * dot(high, vec3u(1, 2, 4));
+    }
+    velocity[i] = vec4f(0, 0, 0, f32(mask));
+    return;
+  }
+  let x = collect(i);
+  let y = collect(i + sim.volume);
+  let z = collect(i + 2u * sim.volume);
+  let mass = vec3f(x.x, y.x, z.x);
+  let v = vec3f(x.y, y.y, z.y) / max(mass, vec3f(1e-20));
+  // The outside halo supplies high wall faces. Lower wall faces live in
+  // the first interior cells. A static free-slip wall has no normal flux.
+  velocity[i] = vec4f(select(vec3f(0), v + sim.gravity * sim.dt, c > vec3u(1)), 0);
+}
+`
+

@@ -1,0 +1,209 @@
+import { checkVector, PARTICLE_STRIDE } from './particles.js'
+import { createSolver } from './solver.js'
+
+function integer(value, name, min = 1) {
+  if (!Number.isSafeInteger(value) || value < min) throw new RangeError(`${name} must be an integer ≥ ${min}`)
+}
+
+function validateParticles(data, { origin, max, count }) {
+  if (!(data instanceof Float32Array) || data.length !== count * PARTICLE_STRIDE) {
+    throw new TypeError(`Expected ${count} packed particles`)
+  }
+  for (let i = 0; i < data.length; i += PARTICLE_STRIDE) {
+    for (let j = 0; j < PARTICLE_STRIDE; ++j) {
+      if (!Number.isFinite(data[i + j])) throw new RangeError('Non-finite particle data')
+    }
+    const radius = data[i + 3]
+    for (let a = 0; a < 3; ++a) {
+      if (data[i+a] < origin[a] || data[i+a] > max[a]) throw new RangeError('Particle outside the grid')
+      if (radius < 0 || 2 * radius > max[a] - origin[a]) throw new RangeError('Invalid particle radius')
+    }
+  }
+}
+
+function configuration(device, options) {
+  const { size, cellSize, particles, origin = [0, 0, 0], gravity = [0, -9.81, 0],
+    solverIterations = 100 } = options
+  checkVector(size, 'size')
+  checkVector(origin, 'origin')
+  checkVector(gravity, 'gravity')
+  for (const n of size) integer(n, 'grid dimension', 2)
+  integer(solverIterations, 'solverIterations', 0)
+  const h = Math.fround(cellSize)
+  if (!Number.isFinite(cellSize) || !Number.isFinite(h) || h <= 0) {
+    throw new RangeError('cellSize must be positive and representable in float32')
+  }
+  const count = particles?.length / PARTICLE_STRIDE
+  integer(count, 'particle count')
+  const [nx, ny, nz] = size
+  const volume = (nx + 2) * (ny + 2) * (nz + 2)
+  const stride = [1, nx + 2, (nx + 2) * (ny + 2)]
+  const limit = device.limits.maxComputeWorkgroupsPerDimension
+  if (Math.ceil(count / 128) > limit || Math.ceil(volume * 3 / 64) > limit ||
+      size.some((n, i) => Math.ceil(n / (i === 0 ? 16 : 4)) > limit)) {
+    throw new RangeError('Grid or particle dispatch exceeds the device limit')
+  }
+  const min = Array.from(origin, Math.fround)
+  const max = Array.from(size, (n, i) => Math.fround(min[i] + Math.fround(h * n)))
+  if (max.some((v, a) => !Number.isFinite(v) || v <= min[a])) {
+    throw new RangeError('Grid bounds exceed float32 precision')
+  }
+  const config = {
+    size: Array.from(size), origin: min, cellSize: h, max,
+    gravity: Array.from(gravity), count, volume, stride, solverIterations
+  }
+  validateParticles(particles, config)
+  return config
+}
+
+function uniforms(config) {
+  const { size, count, origin, cellSize, gravity, stride, volume } = config
+  const data = new Float32Array(20)
+  const ints = new Uint32Array(data.buffer)
+  ints.set([...size, count])
+  data.set([...origin, cellSize], 4)
+  data.set(gravity, 8)
+  ints.set([...stride, volume], 12)
+  // Conservative SOR parameter for changing free surfaces. A full sweep is
+  // one red and one black dispatch. Stay below 2 even on very large grids.
+  const diameter = Math.min(48, Math.max(...size))
+  data[16] = 2 / (1 + Math.sin(Math.PI / diameter))
+  return data
+}
+
+async function readBuffer(device, buffer, ArrayType) {
+  const staging = device.createBuffer({
+    label: 'APIC readback', size: buffer.size,
+    usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
+  })
+  try {
+    const encoder = device.createCommandEncoder()
+    encoder.copyBufferToBuffer(buffer, 0, staging, 0, buffer.size)
+    device.queue.submit([encoder.finish()])
+    await staging.mapAsync(GPUMapMode.READ)
+    const copy = new ArrayType(staging.getMappedRange().slice(0))
+    staging.unmap()
+    return copy
+  } finally {
+    staging.destroy()
+  }
+}
+
+function allocate(device, c, buffers) {
+  const { count, volume } = c
+  const { STORAGE, COPY_DST, COPY_SRC, UNIFORM, VERTEX } = GPUBufferUsage
+  const specs = {
+    params: [80, UNIFORM | COPY_DST],
+    particles: [count * PARTICLE_STRIDE * 4, STORAGE | COPY_DST | COPY_SRC | VERTEX],
+    heads: [16 * volume, STORAGE | COPY_DST | COPY_SRC],
+    links: [12 * count, STORAGE],
+    bins: [3 * 64 * volume, STORAGE],
+    velocity: [16 * volume, STORAGE | COPY_SRC],
+    scratch: [16 * volume, STORAGE],
+    equation: [8 * volume, STORAGE],
+    pressure: [4 * volume, STORAGE | COPY_SRC]
+  }
+  for (const [name, [size, usage]] of Object.entries(specs)) {
+    if (size > device.limits.maxStorageBufferBindingSize || size > device.limits.maxBufferSize) {
+      throw new RangeError(`${name} requires ${size} bytes, exceeding the device buffer limit`)
+    }
+    buffers[name] = device.createBuffer({ label: `APIC ${name}`, size, usage })
+  }
+}
+
+/** Create a renderer-independent, GPU-resident simulation. The caller owns the device. */
+export async function createSimulation(device, options) {
+  const config = configuration(device, options)
+  const buffers = {}
+  const params = uniforms(config)
+  let destroyed = false
+  const destroy = () => {
+    if (destroyed) return
+    destroyed = true
+    for (const buffer of Object.values(buffers)) buffer.destroy()
+  }
+  function checkAlive() {
+    if (destroyed) throw new Error('Simulation has been destroyed')
+  }
+
+  // Pop both scopes before awaiting, so concurrent creations cannot interfere.
+  let encode, failure
+  device.pushErrorScope('out-of-memory')
+  device.pushErrorScope('validation')
+  try {
+    allocate(device, config, buffers)
+    encode = createSolver(device, buffers, config)
+    device.queue.writeBuffer(buffers.params, 0, params)
+    device.queue.writeBuffer(buffers.particles, 0, options.particles)
+  } catch (error) {
+    failure = error
+  }
+  const [validation, oom] = await Promise.all([device.popErrorScope(), device.popErrorScope()])
+  if (failure || validation || oom) {
+    destroy()
+    if (failure) throw failure
+    if (oom) throw new RangeError(oom.message || 'Insufficient GPU memory')
+    throw new Error(validation.message)
+  }
+
+  return Object.freeze({
+    count: config.count,
+    size: Object.freeze(config.size),
+    origin: Object.freeze(config.origin),
+    max: Object.freeze(config.max),
+    cellSize: config.cellSize,
+    particleBuffer: buffers.particles,
+
+    /** Advance dt seconds. No mapping, GPU waits or new GPU buffers on this path. */
+    step(dt = 1 / 60, { substeps = 1, solverIterations = config.solverIterations } = {}) {
+      checkAlive()
+      if (!Number.isFinite(dt) || dt < 0) throw new RangeError('dt must be finite and nonnegative')
+      integer(substeps, 'substeps')
+      integer(solverIterations, 'solverIterations', 0)
+      const delta = Math.fround(dt / substeps)
+      if (!Number.isFinite(delta) || (dt > 0 && delta === 0)) {
+        throw new RangeError('Substep duration must be representable in float32')
+      }
+      if (params[11] !== delta) {
+        params[11] = delta
+        device.queue.writeBuffer(buffers.params, 44, params, 11, 1)
+      }
+      const encoder = device.createCommandEncoder({ label: 'APIC step' })
+      for (let i = 0; i < substeps; ++i) encode(encoder, solverIterations)
+      device.queue.submit([encoder.finish()])
+    },
+
+    setGravity(gravity) {
+      checkAlive()
+      checkVector(gravity, 'gravity')
+      params.set(gravity, 8)
+      device.queue.writeBuffer(buffers.params, 32, params, 8, 3)
+    },
+
+    reset(particles) {
+      checkAlive()
+      validateParticles(particles, config)
+      device.queue.writeBuffer(buffers.particles, 0, particles)
+    },
+
+    readParticles() {
+      checkAlive()
+      return readBuffer(device, buffers.particles, Float32Array)
+    },
+
+    async readGrid() {
+      checkAlive()
+      const [velocity, pressure, heads] = await Promise.all([
+        readBuffer(device, buffers.velocity, Float32Array),
+        readBuffer(device, buffers.pressure, Float32Array),
+        readBuffer(device, buffers.heads, Uint32Array)
+      ])
+      const fluid = new Uint8Array(config.volume)
+      for (let i = 0; i < fluid.length; ++i) fluid[i] = heads[i * 4 + 3]
+      return { velocity, pressure, fluid, stride: [...config.stride] }
+    },
+
+    destroy
+  })
+}
+

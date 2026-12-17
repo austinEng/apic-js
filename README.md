@@ -1,0 +1,126 @@
+# apic-js
+
+A 3D free-surface liquid simulator for WebGPU. The library takes a `GPUDevice`, a uniform grid and equal-mass particles. It submits APIC transfers, pressure projection and advection to the GPU. A stable particle buffer lets a renderer consume the result directly.
+
+The ES modules in `src/` have no runtime dependencies or DOM access. The browser viewer, orbit camera, calibration and dam-break preset live in `demo/`. TypeScript declarations are included.
+
+## Run the demo
+
+```sh
+npm start
+```
+
+Open [the local viewer](http://127.0.0.1:8790/demo/) in a browser with WebGPU enabled. The server uses Node's standard library. Set `PORT` to change the port. For hosting elsewhere, serve `demo/` and `src/` together over HTTPS.
+
+The viewer recreates the [WebGL dam break](https://austineng.github.io/WebGL-PIC-FLIP-Fluid/demo/). A block spanning `[-0.6, -0.4, -0.4]` to `[0, 0.4, 0.4]` drops into a 1.6 × 1 × 1 tank, rounded up to whole grid cells. Blue particles brighten with speed. Each displayed simulation step advances 1/60 second, so playback speed depends on the display and GPU.
+
+- Drag to orbit, scroll or pinch to zoom, and double-click to reset the camera.
+- Use the playback buttons to restart, pause, resume or advance one frame. With focus on the scene, press **R**, **Space** or **Right arrow**.
+- **Density** changes resolution and restarts the scene. With density `d`, grid spacing is `2 / cbrt(d)` and particle spacing is `1 / cbrt(4d)`. The header shows the actual count.
+- **Solver steps** sets the number of red-black pressure sweeps per simulation step. Changes apply on the next step.
+
+Startup calibration begins at density 100,000 and searches tiers from 5,000 to 1,000,000 for the highest meeting the 30 FPS target. Each probe warms up, then times up to eight opening frames including drawing and GPU completion. The visible run starts fresh. The selected resolution stays fixed until you change it. A slow device can still run below 30 FPS at the smallest tier.
+
+## Use the library
+
+Import the source directly, or install the local directory with `npm install /path/to/apic-js` and import from `'apic-js'`.
+
+```js
+import { boxParticles, createSimulation } from './src/index.js'
+
+const adapter = await navigator.gpu?.requestAdapter()
+if (!adapter) throw new Error('WebGPU unavailable')
+const device = await adapter.requestDevice()
+
+const seed = boxParticles({
+  min: [0.1, 0.15, 0.1],
+  max: [0.7, 0.9, 0.9],
+  spacing: 0.0125
+})
+
+const sim = await createSimulation(device, {
+  size: [64, 40, 40],
+  cellSize: 0.025,
+  particles: seed,
+  gravity: [0, -9.81, 0],
+  solverIterations: 100
+})
+
+sim.step(1 / 60, { substeps: 2 })
+// Render sim.count instances from sim.particleBuffer on the same device.
+const state = await sim.readParticles() // optional snapshot for analysis
+console.log(state.slice(0, 3))          // first marker's world position
+
+sim.reset(seed)
+sim.setGravity([1, -9.81, 0])
+sim.step()
+sim.destroy()
+```
+
+### Setup and stepping
+
+`createSimulation(device, options)` returns a promise for a simulation. The caller owns the device. Simulations on one device share compute pipelines and have independent buffers and parameters.
+
+| Option | Meaning |
+| --- | --- |
+| `size` | Cell counts `[nx, ny, nz]`. Each must be an integer of at least two. |
+| `cellSize` | Positive edge length of a cubic cell, in world units. |
+| `origin` | Lower corner, default `[0, 0, 0]`. The upper corner is `origin + size * cellSize`. |
+| `particles` | Nonempty packed `Float32Array` of markers within the domain. |
+| `gravity` | Constant acceleration, default `[0, -9.81, 0]`. |
+| `solverIterations` | Full pressure sweeps per substep, default 100. Zero bypasses the pressure correction for diagnostics. |
+
+- `step(dt = 1 / 60, { substeps = 1, solverIterations } = {})` submits one command buffer and returns immediately. Each substep advances `dt / substeps`. An iteration override lasts for that call. A zero-duration step performs transfers and projection with fixed positions.
+- `setGravity([x, y, z])` changes acceleration for subsequent calls.
+- `reset(particles)` uploads a new state with the same count. The next step reconstructs the grid. Create a new simulation to change grid dimensions or marker count.
+- `readParticles()` and `readGrid()` return promises for CPU snapshots. They copy GPU data and wait for completion. Keep them out of the frame loop when rendering on the GPU.
+- `destroy()` releases simulation buffers, including `particleBuffer`. It is safe to call twice.
+
+### Initial conditions and buffer layout
+
+`boxParticles({ min, max, spacing, velocity?, affine?, radius? })` seeds a regular lattice starting at `min` and excluding `max`. `packParticles([{ position, velocity?, affine?, radius? }, ...])` accepts arbitrary markers. `concatParticles(...arrays)` combines packed regions. All markers have equal mass. Use consistent spacing across regions.
+
+Velocity and affine gradients default to zero. Affine rows are spatial derivatives of each velocity component in world coordinates. For a rotating region, set the velocity of each marker to the local rigid-body velocity and its gradient to the corresponding skew-symmetric matrix. The radius controls wall clearance. It defaults to half the spacing for boxes and zero for individual markers. Use a positive clearance to keep markers off zero-flux faces.
+
+`PARTICLE_STRIDE` is 16 floats, or 64 bytes. `sim.count` records remain in input order. The buffer supports `STORAGE`, `VERTEX`, `COPY_SRC` and `COPY_DST` usage.
+
+| Float offsets | Values |
+| --- | --- |
+| 0–3 | `x, y, z, radius` |
+| 4–7 | `∂vx/∂x, ∂vx/∂y, ∂vx/∂z, vx` |
+| 8–11 | `∂vy/∂x, ∂vy/∂y, ∂vy/∂z, vy` |
+| 12–15 | `∂vz/∂x, ∂vz/∂y, ∂vz/∂z, vz` |
+
+See [the instanced particle renderer](demo/renderer.js) for direct vertex binding. The demo reads positions and the last float of each affine row.
+
+### Numerical method
+
+The implementation follows the [affine particle-in-cell method](https://math.ucdavis.edu/~jteran/papers/JSSTS15.pdf) on a [staggered MAC grid](https://www.cs.ucr.edu/~shinar/papers/2019-mac-apic.pdf).
+
+1. Each marker contributes a trilinearly weighted local velocity `v + C (x_face − x_particle)` on the three staggered face lattices. Integer atomics build per-stencil lists. Independent invocations reduce each list to eight mass and momentum contributions in float32, then faces gather neighboring partial sums. Floating-point summation order can vary between runs.
+2. The solver normalizes face momentum, applies gravity and enforces stationary free-slip walls. Cells containing markers are liquid. Air pressure is zero, and solid neighbors are removed from the pressure diagonal.
+3. Red-black successive over-relaxation solves a matrix-free Poisson system. Each color uses a separate dispatch for global synchronization. The pressure gradient corrects the face velocities.
+4. Four layers of extrapolation supply velocities near the free surface. Only faces touching liquid seed the extension. Each marker samples the projected field and its analytical trilinear derivatives at the start of the substep. Midpoint integration advances the position, respecting the wall clearance.
+
+`readGrid()` describes the most recent substep's grid **before** particle advection. For zero-based cell `[x, y, z]` compute `i = x + 1 + (y + 1) * stride[1] + (z + 1) * stride[2]`. The extra cell on each side is a halo. `fluid[i]` is the occupancy flag. `pressure[i]` is the pressure impulse scaled by inverse density and cell width, `p * dt / (ρ h)`. `velocity[4*i + a]` is component `a` on the cell's lower face and `velocity[4*(i + stride[a]) + a]` is its upper face. The fourth float holds the three-bit validity mask for extrapolation.
+
+### Accuracy and resource limits
+
+The solver models one incompressible liquid in a rectangular tank. It uses a fixed number of pressure sweeps and a particle-based free surface. Some divergence, volume drift and energy dissipation are expected. Increase the sweep count for deep or high-resolution grids. Increase substeps when fast particles cross several cells in one step. The solver does not automatically adjust the timestep or reseed particles.
+
+For `N` particles and `V = (nx+2)(ny+2)(nz+2)` padded cells, persistent GPU storage is approximately `76N + 252V` bytes plus uniforms. This excludes the input array, staging copies and renderer. Setup checks buffer and dispatch limits. The largest individual buffers are `64N` and `192V` bytes.
+
+## Tests and benchmarking
+
+Use Node 22.14 or later and a GPU supported by the native Dawn development dependency.
+
+```sh
+npm ci
+npm test
+npm run bench -- 100000 300000 600000 1000000
+```
+
+Tests compare GPU transfers, gradients and midpoint updates to a scalar reference, exercise rigid rotation, measure divergence and wall flux, and check symmetry, ceiling release, dam-break behavior, input validation, independent simulations and calibration. The native binding keeps polling after mapped readbacks. The test runner exits after the tests and GPU teardown hooks complete.
+
+The benchmark warms up the device and reports the median of 12 batches of five steps, waiting for GPU completion at each boundary. Set `ITERATIONS` to vary the number of pressure sweeps. These timings include command submission and GPU simulation work. Use the viewer's frame counter to measure playback with rendering.
+

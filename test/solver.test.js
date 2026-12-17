@@ -1,0 +1,207 @@
+import { after, before, test } from 'node:test'
+import assert from 'node:assert/strict'
+import { boxParticles, createSimulation, packParticles } from 'apic-js'
+import { damBreak } from '../demo/scene.js'
+import { releaseDevice, testDevice } from './device.js'
+import { divergence, dot, sample, scatter } from './reference.js'
+
+let device
+before(async () => { device = await testDevice() })
+after(async () => {
+  if (device) await releaseDevice(device, { readback: true })
+  device = null
+})
+const axes = [0, 1, 2]
+const close = (actual, expected, tolerance = 2e-5) => {
+  assert.ok(Math.abs(actual - expected) <= tolerance, `${actual} != ${expected} within ${tolerance}`)
+}
+async function setup(t, options) {
+  const sim = await createSimulation(device, options)
+  t.after(() => sim.destroy())
+  return sim
+}
+
+test('staggered scatter, gradient and midpoint advection agree with a scalar reference', async t => {
+  const size = [9, 8, 7], origin = [-1, -1, -0.5], cellSize = 0.25
+  const particles = boxParticles({ min: [-0.55, -0.54, -0.17], max: [0.71, 0.53, 0.82], spacing: 0.17 })
+  // Different velocity fields and affine rows exercise all three lattices.
+  for (let i = 0; i < particles.length; i += 16) {
+    for (let j = 4; j < 16; ++j) particles[i+j] = Math.sin(i + j * 0.51)
+  }
+  const sim = await setup(t, { size, origin, cellSize, particles, gravity: [0, 0, 0], solverIterations: 0 })
+  const dt = 0.014
+  sim.step(dt)
+  const grid = await sim.readGrid()
+  const moved = await sim.readParticles()
+  let checked = 0
+  for (let z = 0; z < size[2]; ++z) {
+    for (let y = 0; y < size[1]; ++y) {
+      for (let x = 0; x < size[0]; ++x) {
+        const c = [x, y, z]
+        const i = dot([x+1, y+1, z+1], grid.stride)
+        for (const a of axes) {
+          if (!grid.fluid[i] && !grid.fluid[i-grid.stride[a]]) continue
+          const face = axes.map(d => origin[d] + cellSize * (c[d] + (a === d ? 0 : 0.5)))
+          close(grid.velocity[4*i+a], scatter(particles, face, a, cellSize))
+          checked++
+        }
+      }
+    }
+  }
+  assert.ok(checked > 300)
+  for (let i = 0; i < particles.length; i += 16) {
+    const x = Array.from(particles.subarray(i, i+3))
+    const rows = axes.map(a => sample(grid, sim, x, a))
+    const mid = axes.map(a => x[a] + dt * 0.5 * rows[a][3])
+    for (const a of axes) {
+      for (let j = 0; j < 4; ++j) close(moved[i+4*(a+1)+j], rows[a][j])
+      close(moved[i+a], x[a] + dt * sample(grid, sim, mid, a)[3], 1e-6)
+    }
+  }
+})
+
+test('APIC reproduces rigid rotation and its full affine matrix in the interior', async t => {
+  const affine = [[0, -2, 1], [2, 0, -0.4], [-1, 0.4, 0]]
+  const particles = boxParticles({ min: [1.25, 1.25, 1.25], max: [7, 7, 7], spacing: 0.5, affine })
+  for (let i = 0; i < particles.length; i += 16) {
+    for (const a of axes) particles[i+7+4*a] = dot(affine[a], particles.subarray(i, i+3)) + 0.3
+  }
+  const sim = await setup(t, { size: [8, 8, 8], cellSize: 1, particles })
+  sim.step(0)
+  const result = await sim.readParticles()
+  for (let i = 0; i < particles.length; i += 16) {
+    if (axes.some(a => particles[i+a] < 2 || particles[i+a] > 6)) continue
+    for (let j = 0; j < 16; ++j) close(result[i+j], particles[i+j])
+  }
+})
+
+test('pressure removes divergence and all six walls have zero normal flux', async t => {
+  const scene = damBreak(15_000)
+  const sim = await setup(t, scene)
+  for (let i = 0; i < 12; ++i) sim.step()
+  const seed = await sim.readParticles()
+  sim.step(0, { solverIterations: 0 })
+  const initial = divergence(await sim.readGrid(), scene.cellSize)
+  sim.reset(seed)
+  sim.step(0)
+  const grid = await sim.readGrid()
+  const projected = divergence(grid, scene.cellSize)
+  t.diagnostic(`RMS divergence ${initial.toPrecision(4)} → ${projected.toPrecision(4)} s⁻¹`)
+  assert.ok(initial > 0.1 && projected < 0.001 * initial)
+  for (const a of axes) {
+    const b = (a+1)%3, c = (a+2)%3
+    for (let y = 1; y <= sim.size[b]; ++y) {
+      for (let z = 1; z <= sim.size[c]; ++z) {
+        const lo = y * grid.stride[b] + z * grid.stride[c] + grid.stride[a]
+        const hi = lo + sim.size[a] * grid.stride[a]
+        assert.equal(grid.velocity[4*lo+a], 0)
+        assert.equal(grid.velocity[4*hi+a], 0)
+      }
+    }
+  }
+})
+
+test('free fall, gravity changes, substeps, reset and disposal', async t => {
+  const particles = packParticles([{ position: [4.3, 5.1, 3.7], radius: 0.1 }])
+  const sim = await setup(t, { size: [8, 8, 8], cellSize: 1, particles })
+  sim.setGravity([0, -10, 0])
+  sim.step(0.1, { substeps: 2 })
+  const result = await sim.readParticles()
+  close(result[11], -1)
+  close(result[1], 5.1 - 0.025 - 0.05)
+  sim.reset(particles)
+  assert.deepEqual(await sim.readParticles(), particles)
+  assert.throws(() => sim.step(-1), /dt/)
+  assert.throws(() => sim.step(1, { substeps: 0 }), /substeps/)
+  assert.throws(() => sim.reset(particles.subarray(1)), /packed/)
+  sim.destroy()
+  assert.throws(() => sim.step(), /destroyed/)
+})
+
+test('a marker in contact with the ceiling can fall away under gravity', async t => {
+  const particles = packParticles([{ position: [2.4, 3.95, 1.7], radius: 0.05 }])
+  const sim = await setup(t, { size: [4, 4, 4], cellSize: 1, particles })
+  for (let i = 0; i < 60; ++i) sim.step()
+  const data = await sim.readParticles()
+  assert.ok(data[1] < 3.5, `Marker y=${data[1]}`)
+})
+
+test('dam break remains finite and bounded through impact and return', async t => {
+  const scene = damBreak(15_000)
+  const sim = await setup(t, scene)
+  function energy(data) {
+    let sum = 0
+    for (let i = 0; i < data.length; i += 16) {
+      sum += 9.81 * (data[i+1] - sim.origin[1])
+      for (const a of axes) sum += 0.5 * data[i+7+4*a] ** 2
+    }
+    return sum / sim.count
+  }
+  const initial = energy(scene.particles)
+  for (let n = 0; n < 5; ++n) {
+    for (let i = 0; i < 24; ++i) sim.step()
+    const data = await sim.readParticles()
+    assert.ok(data.every(Number.isFinite))
+    assert.ok(energy(data) <= initial * 1.01)
+    let right = -Infinity
+    for (let i = 0; i < data.length; i += 16) {
+      right = Math.max(right, data[i])
+      for (const a of axes) {
+        assert.ok(data[i+a] >= sim.origin[a] + data[i+3] - 1e-6)
+        assert.ok(data[i+a] <= sim.max[a] - data[i+3] + 1e-6)
+      }
+    }
+    assert.ok(right > 0.5)
+  }
+})
+
+
+test('velocity extrapolation respects mirror symmetry at opposite walls', async t => {
+  const seed = sign => packParticles([{
+    position: [3 - 1.8 * sign, 2.2, 2.3], velocity: [0.8 * sign, 0.2, -0.1]
+  }])
+  const sim = await setup(t, { size: [6, 6, 6], cellSize: 1, particles: seed(1) })
+  sim.step()
+  const left = await sim.readParticles()
+  sim.reset(seed(-1))
+  sim.step()
+  const right = await sim.readParticles()
+  close(left[0] + right[0], 6)
+  for (const a of axes) {
+    const sign = a === 0 ? -1 : 1
+    close(left[7+4*a], sign * right[7+4*a])
+    for (const d of axes) close(left[4+4*a+d], sign * (d === 0 ? -1 : 1) * right[4+4*a+d])
+  }
+})
+
+test('invalid grid, device limits and out-of-bounds inputs fail before submitting', async t => {
+  const particles = packParticles([{ position: [1, 1, 1] }])
+  const scene = { size: [4, 4, 4], cellSize: 1, particles }
+  for (const [overrides, reason] of [
+    [{ size: [1, 4, 4] }, /dimension/],
+    [{ size: [1024, 1024, 1024] }, /device limit/],
+    [{ cellSize: 1e-60 }, /cellSize/],
+    [{ origin: [2, 0, 0] }, /outside/],
+    [{ gravity: [0, -1e50, 0] }, /gravity/],
+    [{ solverIterations: 3.5 }, /solverIterations/]
+  ]) await assert.rejects(createSimulation(device, { ...scene, ...overrides }), reason)
+  const sim = await setup(t, scene)
+  assert.throws(() => sim.step(1e100), /float32/)
+  assert.throws(() => sim.reset(particles.fill(NaN)), /finite/)
+  assert.throws(() => sim.setGravity([0, -Infinity, 0]), /gravity/)
+})
+
+test('two simulations on one device keep independent data and parameters', async t => {
+  const particles = packParticles([{ position: [3.7, 4.1, 3.4] }])
+  const scene = { size: [8, 8, 8], cellSize: 1, particles }
+  const [a, b] = await Promise.all([setup(t, scene), setup(t, { ...scene, gravity: [1, 0, 0] })])
+  a.step(0.01)
+  b.step(0.02)
+  a.setGravity([0, 0, 0])
+  a.step(0.02)
+  const [first, second] = await Promise.all([a.readParticles(), b.readParticles()])
+  close(first[7], 0)
+  close(first[11], -0.0981)
+  close(second[7], 0.02)
+  close(second[11], 0)
+})
