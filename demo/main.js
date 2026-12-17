@@ -1,5 +1,5 @@
 import { createSimulation } from '../src/index.js'
-import { calibrate, densities, targetFPS, measureFrames, nextFrame } from './calibration.js'
+import { calibrate, availableDensities, demoLimits, targetFPS, measureFrames, nextFrame } from './calibration.js'
 import { createRenderer } from './renderer.js'
 import { damBreak } from './scene.js'
 
@@ -26,38 +26,52 @@ async function main() {
   if (!window.isSecureContext) throw new Error('Open this demo on localhost or over HTTPS.')
   const adapter = await navigator.gpu?.requestAdapter()
   if (!adapter) throw new Error('Use a browser with WebGPU and hardware acceleration enabled.')
-  const device = await adapter.requestDevice()
+  const device = await adapter.requestDevice({ requiredLimits: demoLimits(adapter.limits) })
+  const densities = availableDensities(device.limits)
   device.lost.then(info => fail(new Error(info.message || 'GPU device lost. Reload to try again.')))
   device.addEventListener('uncapturederror', event => fail(event.error))
   const renderer = await createRenderer(device, document.querySelector('canvas'))
-  const unavailable = new Set()
+  async function createScene(value) {
+    const scene = await createSimulation(device, damBreak(value))
+    try {
+      await renderer.prepareScene(scene)
+      return scene
+    } catch (error) {
+      renderer.releaseScene()
+      scene.destroy()
+      throw error
+    }
+  }
+
+  let unavailableFrom = Infinity
   $('title').textContent = `Calibrating for ${targetFPS} FPS`
   const selected = await calibrate(async value => {
     $('detail').textContent = `Testing density ${value.toLocaleString()}`
     await nextFrame()
     let probe
     try {
-      probe = await createSimulation(device, damBreak(value))
+      probe = await createScene(value)
       return await measureFrames(() => {
         probe.step(1 / 60, settings)
         renderer.draw(probe)
       }, device.queue)
     } catch (error) {
       if (!(error instanceof RangeError)) throw error
-      unavailable.add(value)
+      unavailableFrom = Math.min(unavailableFrom, value)
       return Infinity
     } finally {
+      renderer.releaseScene()
       probe?.destroy()
     }
-  })
+  }, densities)
 
   for (const value of densities) {
     const option = new Option(value.toLocaleString(), value)
-    option.disabled = unavailable.has(value)
+    option.disabled = value >= unavailableFrom
     density.add(option)
   }
   density.value = selected
-  let simulation, busy = false, running = true, pending = 0
+  let simulation, currentDensity, busy = false, running = true, pending = 0
   let frames = 0, start = 0
   function pause(paused) {
     running = !paused
@@ -75,8 +89,26 @@ async function main() {
     busy = density.disabled = true
     try {
       await device.queue.onSubmittedWorkDone()
-      simulation?.destroy()
-      simulation = await createSimulation(device, damBreak(Number(density.value)))
+      const value = Number(density.value)
+      if (value === currentDensity) {
+        simulation.reset(damBreak(value).particles)
+      } else {
+        renderer.releaseScene()
+        simulation?.destroy()
+        try {
+          simulation = await createScene(value)
+          currentDensity = value
+        } catch (error) {
+          if (!(error instanceof RangeError) || !currentDensity) throw error
+          // A manual choice can exceed available memory even when individual
+          // bindings fit. Restore the last working density in that case.
+          for (const option of density.options) {
+            if (Number(option.value) >= value) option.disabled = true
+          }
+          density.value = currentDensity
+          simulation = await createScene(currentDensity)
+        }
+      }
       renderer.draw(simulation)
       $('count').textContent = simulation.count.toLocaleString()
       pause(!running)

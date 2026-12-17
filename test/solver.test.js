@@ -137,7 +137,7 @@ test('dam break remains finite and bounded through impact and return', async t =
     }
     return sum / sim.count
   }
-  const initial = energy(scene.particles)
+  const initial = energy(boxParticles(scene.particles))
   for (let n = 0; n < 5; ++n) {
     for (let i = 0; i < 24; ++i) sim.step()
     const data = await sim.readParticles()
@@ -204,4 +204,37 @@ test('two simulations on one device keep independent data and parameters', async
   close(first[11], -0.0981)
   close(second[7], 0.02)
   close(second[11], 0)
+})
+
+test('GPU box initialization and reset exactly match the packed CPU lattice', async t => {
+  const box = {
+    min: [-0.9, -0.65, -0.44], max: [0.6, 0.4, 0.8], spacing: 0.079,
+    velocity: [0.17, -0.29, 0.43], radius: 0.018,
+    affine: [[0.1, 1, 2], [3, 4, -3], [0, 0.5, 0.005]]
+  }
+  const expected = boxParticles(box)
+  const sim = await setup(t, { size: [20, 20, 20], cellSize: 0.1, origin: [-1, -1, -1], particles: box })
+  assert.deepEqual(await sim.readParticles(), expected)
+  sim.step()
+  sim.reset(box)
+  assert.deepEqual(await sim.readParticles(), expected)
+  assert.throws(() => sim.reset({ ...box, radius: 2 }), /radius/)
+  await assert.rejects(createSimulation(device, { size: [5, 5, 5], cellSize: 1, particles: box }), /outside/)
+})
+
+test('four transfer lanes retain every contribution in a crowded bin', async t => {
+  const position = [3.21, 2.37, 1.57]
+  const markers = Array.from({ length: 2051 }, (_, i) => ({
+    position, velocity: [Math.cos(i), i % 5, 0.3]
+  }))
+  const particles = packParticles(markers)
+  const sim = await setup(t, { size: [7, 5, 4], cellSize: 1, particles, solverIterations: 0 })
+  sim.step(0)
+  const { velocity, stride } = await sim.readGrid()
+  const i = dot([4, 3, 2], stride)
+  for (const a of axes) {
+    const expected = markers.reduce((sum, p) => sum + p.velocity[a], 0) / markers.length
+    close(velocity[4*i+a], expected)
+    close(velocity[4*(i+stride[a])+a], expected)
+  }
 })

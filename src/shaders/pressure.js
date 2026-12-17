@@ -1,7 +1,7 @@
 import { common } from './common.js'
 
 export const pressure = common + /* wgsl */ `
-@group(0) @binding(1) var<storage, read> cells: array<vec4u>;
+@group(0) @binding(1) var<storage, read> cells: array<u32>;
 @group(0) @binding(2) var<storage, read_write> velocity: array<vec4f>;
 @group(0) @binding(3) var<storage, read_write> equation: array<vec2f>;
 @group(0) @binding(4) var<storage, read_write> p: array<f32>;
@@ -11,7 +11,7 @@ fn buildSystem(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.x;
   if (i >= sim.volume) { return; }
   p[i] = 0;
-  if (cells[i].w == 0u) {
+  if (cells[i] == 0u) {
     equation[i] = vec2f(0);
     return;
   }
@@ -56,8 +56,8 @@ fn project(@builtin(global_invocation_id) gid: vec3u) {
   let lower = vec3f(p[i-1u], p[i-s.y], p[i-s.z]);
   let v = velocity[i].xyz - (vec3f(p[i]) - lower);
   let wall = c == vec3u(1);
-  let adjacent = vec3u(cells[i-1u].w, cells[i-s.y].w, cells[i-s.z].w);
-  let known = adjacent | vec3u(cells[i].w);
+  let adjacent = vec3u(cells[i-1u], cells[i-s.y], cells[i-s.z]);
+  let known = adjacent | vec3u(cells[i]);
   let mask = dot(known, vec3u(1, 2, 4));
   velocity[i] = vec4f(select(v, vec3f(0), wall), f32(mask));
 }

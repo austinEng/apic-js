@@ -19,24 +19,24 @@ The viewer recreates the [WebGL dam break](https://austineng.github.io/WebGL-PIC
 - **Density** changes resolution and restarts the scene. With density `d`, grid spacing is `2 / cbrt(d)` and particle spacing is `1 / cbrt(4d)`. The header shows the actual count.
 - **Solver steps** sets the number of red-black pressure sweeps per simulation step. Changes apply on the next step.
 
-Startup calibration begins at density 100,000 and searches tiers from 5,000 to 1,000,000 for the highest meeting the 30 FPS target. Each probe warms up, then times up to eight opening frames including drawing and GPU completion. The visible run starts fresh. The selected resolution stays fixed until you change it. A slow device can still run below 30 FPS at the smallest tier.
+Startup calibration begins at density 100,000 and searches tiers from 5,000 to 8,000,000 (up to 12,322,556 particles) for the highest meeting the 30 FPS target. Each probe warms up, then times up to eight opening frames including drawing and GPU completion. Only the opening frames are timed. Hardware buffer limits and allocation failures rule out tiers the GPU cannot hold. The visible run starts fresh. The selected resolution stays fixed until you change it. Later waves can run below 30 FPS as the particles spread out. The device may also miss the target at the minimum tier.
 
 ## Use the library
 
 Import the source directly, or install the local directory with `npm install /path/to/apic-js` and import from `'apic-js'`.
 
 ```js
-import { boxParticles, createSimulation } from './src/index.js'
+import { createSimulation } from './src/index.js'
 
 const adapter = await navigator.gpu?.requestAdapter()
 if (!adapter) throw new Error('WebGPU unavailable')
 const device = await adapter.requestDevice()
 
-const seed = boxParticles({
+const seed = {
   min: [0.1, 0.15, 0.1],
   max: [0.7, 0.9, 0.9],
   spacing: 0.0125
-})
+}
 
 const sim = await createSimulation(device, {
   size: [64, 40, 40],
@@ -66,7 +66,7 @@ sim.destroy()
 | `size` | Cell counts `[nx, ny, nz]`. Each must be an integer of at least two. |
 | `cellSize` | Positive edge length of a cubic cell, in world units. |
 | `origin` | Lower corner, default `[0, 0, 0]`. The upper corner is `origin + size * cellSize`. |
-| `particles` | Nonempty packed `Float32Array` of markers within the domain. |
+| `particles` | A box descriptor or a nonempty packed `Float32Array` of markers within the domain. |
 | `gravity` | Constant acceleration, default `[0, -9.81, 0]`. |
 | `solverIterations` | Full pressure sweeps per substep, default 100. Zero bypasses the pressure correction for diagnostics. |
 
@@ -78,7 +78,9 @@ sim.destroy()
 
 ### Initial conditions and buffer layout
 
-`boxParticles({ min, max, spacing, velocity?, affine?, radius? })` seeds a regular lattice starting at `min` and excluding `max`. `packParticles([{ position, velocity?, affine?, radius? }, ...])` accepts arbitrary markers. `concatParticles(...arrays)` combines packed regions. All markers have equal mass. Use consistent spacing across regions.
+Pass `{ min, max, spacing, velocity?, affine?, radius? }` directly to `particles` or `reset` to generate a regular lattice on the GPU. Only the three one-dimensional coordinate arrays and initial motion are uploaded. The lattice starts at `min` and excludes `max`. Use `boxParticleCount(box)` to size the buffer or `boxParticles(box)` to materialize the same data on the CPU.
+
+`packParticles([{ position, velocity?, affine?, radius? }, ...])` accepts arbitrary markers. `concatParticles(...arrays)` combines packed regions. All markers have equal mass. Use consistent spacing across regions.
 
 Velocity and affine gradients default to zero. Affine rows are spatial derivatives of each velocity component in world coordinates. For a rotating region, set the velocity of each marker to the local rigid-body velocity and its gradient to the corresponding skew-symmetric matrix. The radius controls wall clearance. It defaults to half the spacing for boxes and zero for individual markers. Use a positive clearance to keep markers off zero-flux faces.
 
@@ -91,13 +93,13 @@ Velocity and affine gradients default to zero. Affine rows are spatial derivativ
 | 8–11 | `∂vy/∂x, ∂vy/∂y, ∂vy/∂z, vy` |
 | 12–15 | `∂vz/∂x, ∂vz/∂y, ∂vz/∂z, vz` |
 
-See [the instanced particle renderer](demo/renderer.js) for direct vertex binding. The demo reads positions and the last float of each affine row.
+The [demo renderer](demo/renderer.js) binds this buffer directly for small scenes. At 350,000 particles and above, a [visibility pass](demo/visibility.js) records the closest particle center per screen tile. Each tile is small enough for a particle centered in it to cover it completely. A particle is skipped only if its entire footprint is covered by closer particles or lies outside the viewport. A GPU-generated draw count feeds an indirect draw. This leaves the simulation, marker order and particle diameter unchanged. Overlapping markers at equal depth can trade places in the draw order.
 
 ### Numerical method
 
 The implementation follows the [affine particle-in-cell method](https://math.ucdavis.edu/~jteran/papers/JSSTS15.pdf) on a [staggered MAC grid](https://www.cs.ucr.edu/~shinar/papers/2019-mac-apic.pdf).
 
-1. Each marker contributes a trilinearly weighted local velocity `v + C (x_face − x_particle)` on the three staggered face lattices. Integer atomics build per-stencil lists. Independent invocations reduce each list to eight mass and momentum contributions in float32, then faces gather neighboring partial sums. Floating-point summation order can vary between runs.
+1. Each marker contributes a trilinearly weighted local velocity `v + C (x_face − x_particle)` on the three staggered face lattices. Integer atomics split each stencil bin into four lists. Four lanes accumulate and reduce their eight mass and momentum contributions in float32, then faces gather neighboring partial sums. Floating-point summation order can vary between runs.
 2. The solver normalizes face momentum, applies gravity and enforces stationary free-slip walls. Cells containing markers are liquid. Air pressure is zero, and solid neighbors are removed from the pressure diagonal.
 3. Red-black successive over-relaxation solves a matrix-free Poisson system. Each color uses a separate dispatch for global synchronization. The pressure gradient corrects the face velocities.
 4. Four layers of extrapolation supply velocities near the free surface. Only faces touching liquid seed the extension. Each marker samples the projected field and its analytical trilinear derivatives at the start of the substep. Midpoint integration advances the position, respecting the wall clearance.
@@ -108,7 +110,7 @@ The implementation follows the [affine particle-in-cell method](https://math.ucd
 
 The solver models one incompressible liquid in a rectangular tank. It uses a fixed number of pressure sweeps and a particle-based free surface. Some divergence, volume drift and energy dissipation are expected. Increase the sweep count for deep or high-resolution grids. Increase substeps when fast particles cross several cells in one step. The solver does not automatically adjust the timestep or reseed particles.
 
-For `N` particles and `V = (nx+2)(ny+2)(nz+2)` padded cells, persistent GPU storage is approximately `76N + 252V` bytes plus uniforms. This excludes the input array, staging copies and renderer. Setup checks buffer and dispatch limits. The largest individual buffers are `64N` and `192V` bytes.
+For `N` particles and `V = (nx+2)(ny+2)(nz+2)` padded cells, persistent GPU storage is approximately `76N + 288V` bytes plus uniforms. This excludes the input array, staging copies and renderer. Setup checks buffer and dispatch limits. The largest individual buffers are `64N` and `192V` bytes. Request sufficient `maxStorageBufferBindingSize` and `maxBufferSize` when creating a device for large scenes. The [demo](demo/calibration.js) filters tiers against the adapter limits before requesting a device. At its maximum density the demo needs about 1.51 GiB for the solver and visible-instance buffer, plus screen-sized resources.
 
 ## Tests and benchmarking
 

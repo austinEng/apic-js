@@ -33,7 +33,7 @@ fn velocityAt(q: vec3f) -> vec3f {
                sampleRow(q, vec3u(0,0,1), 2u).w);
 }
 
-@compute @workgroup_size(128)
+@compute @workgroup_size(256)
 fn moveParticles(@builtin(global_invocation_id) gid: vec3u) {
   let id = gid.x;
   if (id >= sim.count) { return; }

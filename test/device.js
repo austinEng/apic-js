@@ -2,12 +2,12 @@ import { create, globals } from 'webgpu'
 
 // Retain Dawn while native callbacks may still poll the instance.
 let gpu
-export async function testDevice() {
+export async function testDevice(limits) {
   Object.assign(globalThis, globals)
   gpu = create([])
   const adapter = await gpu.requestAdapter()
   if (!adapter) throw new Error('No WebGPU adapter available for the tests')
-  return adapter.requestDevice()
+  return adapter.requestDevice(limits ? { requiredLimits: limits(adapter.limits) } : {})
 }
 
 export async function releaseDevice(device, { readback = false } = {}) {

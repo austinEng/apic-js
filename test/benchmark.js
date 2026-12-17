@@ -1,8 +1,9 @@
 import { testDevice, releaseDevice } from './device.js'
+import { demoLimits } from '../demo/calibration.js'
 import { damBreak } from '../demo/scene.js'
 import { createSimulation } from '../src/index.js'
 
-const device = await testDevice()
+const device = await testDevice(demoLimits)
 const densities = process.argv.slice(2).map(Number)
 const iterations = Number(process.env.ITERATIONS ?? 100)
 try {

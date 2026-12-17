@@ -21,7 +21,7 @@ function checkMotion(velocity, affine, radius) {
   if (!isFloat(radius) || radius < 0) throw new RangeError('radius must be nonnegative')
 }
 
-function writeMotion(data, i, velocity, rows, radius) {
+export function writeMotion(data, i, velocity, rows, radius) {
   data[i + 3] = radius
   for (let axis = 0; axis < 3; ++axis) {
     i += 4
@@ -46,15 +46,25 @@ export function packParticles(markers) {
   return data
 }
 
-/** Seed the half-open box [min, max) on a regular lattice, starting at min. */
-export function boxParticles({ min, max, spacing, velocity = zero, affine = noGradient, radius = spacing / 2 }) {
+export function boxLayout({ min, max, spacing, velocity = zero, affine = noGradient, radius = spacing / 2 }) {
   checkVector(min, 'min')
   checkVector(max, 'max')
   if (!isFloat(spacing) || Math.fround(spacing) <= 0) throw new RangeError('spacing must be positive')
   checkMotion(velocity, affine, radius)
   const [nx, ny, nz] = [0, 1, 2].map(axis => Math.ceil((max[axis] - min[axis]) / spacing))
   if (Math.min(nx, ny, nz) < 1) throw new RangeError('max must exceed min on every axis')
-  const data = new Float32Array(nx * ny * nz * PARTICLE_STRIDE)
+  return { shape: [nx, ny, nz], count: nx * ny * nz, min, spacing, velocity, affine, radius }
+}
+
+/** Size a lattice without materializing its particle records. */
+export function boxParticleCount(options) {
+  return boxLayout(options).count
+}
+
+/** Seed the half-open box [min, max) on a regular lattice, starting at min. */
+export function boxParticles(options) {
+  const { shape: [nx, ny, nz], count, min, spacing, velocity, affine, radius } = boxLayout(options)
+  const data = new Float32Array(count * PARTICLE_STRIDE)
   let i = 0
   for (let z = 0; z < nz; ++z) {
     for (let y = 0; y < ny; ++y) {

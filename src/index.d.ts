@@ -23,6 +23,7 @@ export interface Box extends Motion {
 
 export const PARTICLE_STRIDE: 16
 export function packParticles(markers: readonly Particle[]): Float32Array
+export function boxParticleCount(box: Box): number
 export function boxParticles(box: Box): Float32Array
 export function concatParticles(...sets: Float32Array[]): Float32Array
 
@@ -31,7 +32,7 @@ export interface SimulationOptions {
   size: Vec3
   origin?: Vec3
   cellSize: number
-  particles: Float32Array
+  particles: Float32Array | Box
   gravity?: Vec3
   /** Red-black SOR sweeps per substep. Defaults to 100. */
   solverIterations?: number
@@ -63,7 +64,7 @@ export interface Simulation {
   step(dt?: number, options?: StepOptions): void
   setGravity(gravity: Vec3): void
   /** Replace all markers in-place, preserving the particle count. */
-  reset(particles: Float32Array): void
+  reset(particles: Float32Array | Box): void
   readParticles(): Promise<Float32Array>
   readGrid(): Promise<GridSnapshot>
   destroy(): void

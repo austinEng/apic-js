@@ -1,13 +1,22 @@
 import { checkVector, PARTICLE_STRIDE } from './particles.js'
+import { prepareSeed, uploadSeed } from './seed.js'
 import { createSolver } from './solver.js'
 
 function integer(value, name, min = 1) {
   if (!Number.isSafeInteger(value) || value < min) throw new RangeError(`${name} must be an integer ≥ ${min}`)
 }
 
-function validateParticles(data, { origin, max, count }) {
-  if (!(data instanceof Float32Array) || data.length !== count * PARTICLE_STRIDE) {
-    throw new TypeError(`Expected ${count} packed particles`)
+function validateParticles(seed, { origin, max, count }) {
+  if (seed.count !== count) throw new TypeError(`Expected ${count} packed particles`)
+  const { data } = seed
+  if (!data) {
+    const { shape, min, spacing, radius } = seed
+    for (let a = 0; a < 3; ++a) {
+      const last = Math.fround(min[a] + (shape[a] - 1) * spacing)
+      if (Math.fround(min[a]) < origin[a] || last > max[a]) throw new RangeError('Particle box outside the grid')
+      if (2 * Math.fround(radius) > max[a] - origin[a]) throw new RangeError('Invalid particle radius')
+    }
+    return
   }
   for (let i = 0; i < data.length; i += PARTICLE_STRIDE) {
     for (let j = 0; j < PARTICLE_STRIDE; ++j) {
@@ -21,8 +30,8 @@ function validateParticles(data, { origin, max, count }) {
   }
 }
 
-function configuration(device, options) {
-  const { size, cellSize, particles, origin = [0, 0, 0], gravity = [0, -9.81, 0],
+function configuration(device, options, seed) {
+  const { size, cellSize, origin = [0, 0, 0], gravity = [0, -9.81, 0],
     solverIterations = 100 } = options
   checkVector(size, 'size')
   checkVector(origin, 'origin')
@@ -33,13 +42,13 @@ function configuration(device, options) {
   if (!Number.isFinite(cellSize) || !Number.isFinite(h) || h <= 0) {
     throw new RangeError('cellSize must be positive and representable in float32')
   }
-  const count = particles?.length / PARTICLE_STRIDE
+  const { count } = seed
   integer(count, 'particle count')
   const [nx, ny, nz] = size
   const volume = (nx + 2) * (ny + 2) * (nz + 2)
   const stride = [1, nx + 2, (nx + 2) * (ny + 2)]
   const limit = device.limits.maxComputeWorkgroupsPerDimension
-  if (Math.ceil(count / 128) > limit || Math.ceil(volume * 3 / 64) > limit ||
+  if (Math.ceil(count / 256) > limit || Math.ceil(volume / 32) > limit ||
       size.some((n, i) => Math.ceil(n / (i === 0 ? 16 : 4)) > limit)) {
     throw new RangeError('Grid or particle dispatch exceeds the device limit')
   }
@@ -52,7 +61,7 @@ function configuration(device, options) {
     size: Array.from(size), origin: min, cellSize: h, max,
     gravity: Array.from(gravity), count, volume, stride, solverIterations
   }
-  validateParticles(particles, config)
+  validateParticles(seed, config)
   return config
 }
 
@@ -71,14 +80,14 @@ function uniforms(config) {
   return data
 }
 
-async function readBuffer(device, buffer, ArrayType) {
+async function readBuffer(device, buffer, ArrayType, size = buffer.size) {
   const staging = device.createBuffer({
-    label: 'APIC readback', size: buffer.size,
+    label: 'APIC readback', size,
     usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
   })
   try {
     const encoder = device.createCommandEncoder()
-    encoder.copyBufferToBuffer(buffer, 0, staging, 0, buffer.size)
+    encoder.copyBufferToBuffer(buffer, 0, staging, 0, size)
     device.queue.submit([encoder.finish()])
     await staging.mapAsync(GPUMapMode.READ)
     const copy = new ArrayType(staging.getMappedRange().slice(0))
@@ -95,7 +104,7 @@ function allocate(device, c, buffers) {
   const specs = {
     params: [80, UNIFORM | COPY_DST],
     particles: [count * PARTICLE_STRIDE * 4, STORAGE | COPY_DST | COPY_SRC | VERTEX],
-    heads: [16 * volume, STORAGE | COPY_DST | COPY_SRC],
+    heads: [52 * volume, STORAGE | COPY_DST | COPY_SRC],
     links: [12 * count, STORAGE],
     bins: [3 * 64 * volume, STORAGE],
     velocity: [16 * volume, STORAGE | COPY_SRC],
@@ -113,7 +122,8 @@ function allocate(device, c, buffers) {
 
 /** Create a renderer-independent, GPU-resident simulation. The caller owns the device. */
 export async function createSimulation(device, options) {
-  const config = configuration(device, options)
+  const seed = prepareSeed(options.particles)
+  const config = configuration(device, options, seed)
   const buffers = {}
   const params = uniforms(config)
   let destroyed = false
@@ -134,7 +144,7 @@ export async function createSimulation(device, options) {
     allocate(device, config, buffers)
     encode = createSolver(device, buffers, config)
     device.queue.writeBuffer(buffers.params, 0, params)
-    device.queue.writeBuffer(buffers.particles, 0, options.particles)
+    uploadSeed(device, buffers.particles, seed)
   } catch (error) {
     failure = error
   }
@@ -182,8 +192,9 @@ export async function createSimulation(device, options) {
 
     reset(particles) {
       checkAlive()
-      validateParticles(particles, config)
-      device.queue.writeBuffer(buffers.particles, 0, particles)
+      const next = prepareSeed(particles)
+      validateParticles(next, config)
+      uploadSeed(device, buffers.particles, next)
     },
 
     readParticles() {
@@ -196,10 +207,9 @@ export async function createSimulation(device, options) {
       const [velocity, pressure, heads] = await Promise.all([
         readBuffer(device, buffers.velocity, Float32Array),
         readBuffer(device, buffers.pressure, Float32Array),
-        readBuffer(device, buffers.heads, Uint32Array)
+        readBuffer(device, buffers.heads, Uint32Array, config.volume * 4)
       ])
-      const fluid = new Uint8Array(config.volume)
-      for (let i = 0; i < fluid.length; ++i) fluid[i] = heads[i * 4 + 3]
+      const fluid = new Uint8Array(heads)
       return { velocity, pressure, fluid, stride: [...config.stride] }
     },
 

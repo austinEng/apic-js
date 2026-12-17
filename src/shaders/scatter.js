@@ -1,11 +1,12 @@
 import { common } from './common.js'
 
 // Each component has its own staggered lattice. Bin by lower stencil corner,
-// so one invocation can sum all contributions to the same eight faces in
-// float32. The next dispatch combines neighboring bins without float atomics.
+// so four lanes can sum contributions to the same eight faces in float32.
+// Neighboring bins are combined in the next dispatch without float atomics.
 export const scatter = common + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> markers: array<Particle>;
-// Each cell stores three 1-based list heads and an occupancy bit.
+// The first volume words mark fluid cells. Each staggered bin then has
+// four 1-based list heads, reducing serial work as markers bunch up.
 @group(0) @binding(2) var<storage, read_write> heads: array<atomic<u32>>;
 @group(0) @binding(3) var<storage, read_write> links: array<u32>;
 
@@ -17,30 +18,31 @@ struct Contributions {
 @group(0) @binding(5) var<storage, read_write> velocity: array<vec4f>;
 
 fn insert(id: u32, a: u32, s: Stencil) {
-  let head = 4u * cellIndex(s.base) + a;
+  let head = sim.volume + 4u * (a * sim.volume + cellIndex(s.base)) + (id & 3u);
   links[3u * id + a] = atomicExchange(&heads[head], id + 1u);
 }
 
-@compute @workgroup_size(128)
+@compute @workgroup_size(256)
 fn binParticles(@builtin(global_invocation_id) gid: vec3u) {
   let id = gid.x;
   if (id >= sim.count) { return; }
   let q = (markers[id].position - sim.origin) / sim.h;
   let c = min(vec3u(q), sim.size - 1u);
-  atomicStore(&heads[4u * cellIndex(c) + 3u], 1u);
+  atomicStore(&heads[cellIndex(c)], 1u);
   insert(id, 0u, stencil(q, vec3u(1, 0, 0)));
   insert(id, 1u, stencil(q, vec3u(0, 1, 0)));
   insert(id, 2u, stencil(q, vec3u(0, 0, 1)));
 }
 
-@compute @workgroup_size(64)
-fn sumBins(@builtin(global_invocation_id) gid: vec3u) {
-  // Group adjacent invocations by component to keep the particle load uniform.
-  let a = gid.x / sim.volume;
-  if (a >= 3u) { return; }
-  let i = gid.x - a * sim.volume;
+var<workgroup> partial: array<Contributions, 128>;
+@compute @workgroup_size(128)
+fn sumBins(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_index) lane: u32) {
+  let i = gid.x / 4u;
+  let part = gid.x & 3u;
+  let a = gid.y;
   let index = a * sim.volume + i;
-  var head = atomicLoad(&heads[4u * i + a]);
+  var head = 0u;
+  if (i < sim.volume) { head = atomicLoad(&heads[sim.volume + 4u * index + part]); }
   var sum: Contributions;
   if (head != 0u) {
     let axis = vec3u(vec3u(a) == vec3u(0, 1, 2));
@@ -70,7 +72,17 @@ fn sumBins(@builtin(global_invocation_id) gid: vec3u) {
       sum.momentumHigh += hi * (v + slope.z);
     }
   }
-  bins[index] = sum;
+  if (part != 0u) { partial[lane] = sum; }
+  workgroupBarrier();
+  if (part == 0u && i < sim.volume) {
+    for (var j = 1u; j < 4u; j++) {
+      sum.massLow += partial[lane+j].massLow;
+      sum.massHigh += partial[lane+j].massHigh;
+      sum.momentumLow += partial[lane+j].momentumLow;
+      sum.momentumHigh += partial[lane+j].momentumHigh;
+    }
+    bins[index] = sum;
+  }
 }
 
 // Each lane of a partial sum represents a different XY corner.
@@ -100,9 +112,17 @@ fn normalizeGrid(@builtin(global_invocation_id) gid: vec3u) {
     var mask = 0u;
     if (all(c > vec3u(0)) && dot(high, vec3u(1)) == 1u) {
       let neighbor = i - dot(high, sim.stride);
-      mask = atomicLoad(&heads[4u * neighbor + 3u]) * dot(high, vec3u(1, 2, 4));
+      mask = atomicLoad(&heads[neighbor]) * dot(high, vec3u(1, 2, 4));
     }
     velocity[i] = vec4f(0, 0, 0, f32(mask));
+    return;
+  }
+  // An air face is overwritten by extrapolation. Beyond that band the
+  // original transfer has no support and only the body force remains.
+  let s = sim.stride;
+  if ((atomicLoad(&heads[i]) | atomicLoad(&heads[i-1u]) |
+       atomicLoad(&heads[i-s.y]) | atomicLoad(&heads[i-s.z])) == 0u) {
+    velocity[i] = vec4f(select(vec3f(0), sim.gravity * sim.dt, c > vec3u(1)), 0);
     return;
   }
   let x = collect(i);

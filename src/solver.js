@@ -49,9 +49,9 @@ export function createSolver(device, buffers, { size, volume, count }) {
   const backward = extend.bind(params, scratch, velocity)
   const moveGroup = move.bind(params, velocity, particles)
 
-  const particleGroups = Math.ceil(count / 128)
+  const particleGroups = Math.ceil(count / 256)
   const gridGroups = Math.ceil(volume / 128)
-  const binGroups = Math.ceil(3 * volume / 64)
+  const binGroups = Math.ceil(volume / 32)
   const [x, y, z] = size.map((n, i) => Math.ceil(n / (i === 0 ? 16 : 4)))
 
   return (encoder, iterations) => {
@@ -61,7 +61,7 @@ export function createSolver(device, buffers, { size, volume, count }) {
     pass.setPipeline(transfer.binParticles)
     pass.dispatchWorkgroups(particleGroups)
     pass.setPipeline(transfer.sumBins)
-    pass.dispatchWorkgroups(binGroups)
+    pass.dispatchWorkgroups(binGroups, 3)
     pass.setPipeline(transfer.normalizeGrid)
     pass.dispatchWorkgroups(gridGroups)
 
