@@ -6,9 +6,9 @@ import { common } from './common.js'
 export const scatter = common + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> markers: array<Particle>;
 // The first volume words mark fluid cells. Each staggered bin then has
-// four 1-based list heads, reducing serial work as markers bunch up.
+// four 1-based list heads. The last word counts slots in the new work order.
 @group(0) @binding(2) var<storage, read_write> heads: array<atomic<u32>>;
-@group(0) @binding(3) var<storage, read_write> links: array<u32>;
+@group(0) @binding(3) var<storage, read_write> links: array<BinLink>;
 
 struct Contributions {
   massLow: vec4f, massHigh: vec4f,
@@ -18,39 +18,72 @@ struct Contributions {
 @group(0) @binding(5) var<storage, read_write> velocity: array<vec4f>;
 @group(0) @binding(6) var<storage, read_write> faceMass: array<vec4f>;
 
-fn insert(id: u32, a: u32, s: Stencil) {
-  let head = sim.volume + 4u * (a * sim.volume + cellIndex(s.base)) + (id & 3u);
-  links[3u * id + a] = atomicExchange(&heads[head], id + 1u);
+fn insert(slot: u32, a: u32, s: Stencil) {
+  let head = sim.volume + 4u * (a * sim.volume + cellIndex(s.base)) + (slot & 3u);
+  links[slot].next[a] = atomicExchange(&heads[head], slot + 1u);
+}
+
+fn bin(slot: u32, id: u32) {
+  let q = (markers[id].position - sim.origin) / sim.h;
+  let c = min(vec3u(q), sim.size - 1u);
+  atomicStore(&heads[cellIndex(c)], 1u);
+  insert(slot, 0u, stencil(q, vec3u(1, 0, 0)));
+  insert(slot, 1u, stencil(q, vec3u(0, 1, 0)));
+  insert(slot, 2u, stencil(q, vec3u(0, 0, 1)));
+}
+
+@compute @workgroup_size(256)
+fn binInOrder(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= sim.count) { return; }
+  bin(gid.x, gid.x);
 }
 
 @compute @workgroup_size(256)
 fn binParticles(@builtin(global_invocation_id) gid: vec3u) {
-  let id = gid.x;
-  if (id >= sim.count) { return; }
-  let q = (markers[id].position - sim.origin) / sim.h;
-  let c = min(vec3u(q), sim.size - 1u);
-  atomicStore(&heads[cellIndex(c)], 1u);
-  insert(id, 0u, stencil(q, vec3u(1, 0, 0)));
-  insert(id, 1u, stencil(q, vec3u(0, 1, 0)));
-  insert(id, 2u, stencil(q, vec3u(0, 0, 1)));
+  if (gid.x >= sim.count) { return; }
+  bin(gid.x, links[gid.x].particle);
 }
 
 var<workgroup> partial: array<Contributions, 128>;
+var<workgroup> groupCount: atomic<u32>;
+var<workgroup> groupStart: u32;
+
 @compute @workgroup_size(128)
 fn sumBins(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_index) lane: u32) {
+  reduceBin(gid, lane, true, false);
+}
+
+@compute @workgroup_size(128)
+fn sumAndIndex(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_index) lane: u32) {
+  reduceBin(gid, lane, false, true);
+}
+
+@compute @workgroup_size(128)
+fn sumInOrder(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_index) lane: u32) {
+  reduceBin(gid, lane, false, false);
+}
+
+fn reduceBin(gid: vec3u, lane: u32, indexed: bool, rebuild: bool) {
   let i = gid.x / 4u;
   let part = gid.x & 3u;
   let a = gid.y;
   let index = a * sim.volume + i;
   var head = 0u;
   if (i < sim.volume) { head = atomicLoad(&heads[sim.volume + 4u * index + part]); }
+  let first = head;
+  var count = 0u;
   var sum: Contributions;
   if (head != 0u) {
     let axis = vec3u(vec3u(a) == vec3u(0, 1, 2));
     let base = vec3f(paddedCoord(i) - 1u) + 0.5 * vec3f(vec3u(1) - axis);
     while (head != 0u) {
-      let id = head - 1u;
-      head = links[3u * id + a];
+      let slot = head - 1u;
+      head = links[slot].next[a];
+      // When rebuilding, binInOrder made slots equal to IDs. No workgroup
+      // reads the particle field while other groups are overwriting it.
+      var id = slot;
+      if (indexed) { id = links[slot].particle; }
+      count++;
       let q = (markers[id].position - sim.origin) / sim.h;
       let t = clamp(q - base, vec3f(0), vec3f(1));
       let xy = vec4f(1.0-t.x, t.x, 1.0-t.x, t.x) * vec4f(1.0-t.y, 1.0-t.y, t.y, t.y);
@@ -74,7 +107,17 @@ fn sumBins(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_
     }
   }
   if (part != 0u) { partial[lane] = sum; }
+  // Every particle is in exactly one X list. Reserve a contiguous range
+  // for each list with just one global atomic per nonempty workgroup.
+  var localStart = 0u;
+  if (rebuild && a == 0u && count != 0u) {
+    localStart = atomicAdd(&groupCount, count);
+  }
   workgroupBarrier();
+  if (rebuild && a == 0u && lane == 0u) {
+    let total = atomicLoad(&groupCount);
+    if (total != 0u) { groupStart = atomicAdd(&heads[13u * sim.volume], total); }
+  }
   if (part == 0u && i < sim.volume) {
     for (var j = 1u; j < 4u; j++) {
       sum.massLow += partial[lane+j].massLow;
@@ -83,6 +126,18 @@ fn sumBins(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_
       sum.momentumHigh += partial[lane+j].momentumHigh;
     }
     bins[index] = sum;
+  }
+  if (!rebuild) { return; }
+  workgroupBarrier();
+  if (a == 0u) {
+    var cursor = first;
+    var out = groupStart + localStart;
+    while (cursor != 0u) {
+      let id = cursor - 1u;
+      cursor = links[id].next[0];
+      links[out].particle = id;
+      out++;
+    }
   }
 }
 

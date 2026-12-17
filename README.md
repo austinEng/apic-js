@@ -95,6 +95,8 @@ Velocity and affine gradients default to zero. Affine rows are spatial derivativ
 | 8–11 | `∂vy/∂x, ∂vy/∂y, ∂vy/∂z, vy` |
 | 12–15 | `∂vz/∂x, ∂vz/∂y, ∂vz/∂z, vz` |
 
+The GPU uses a separate work order for spatial locality. After eight substeps and every eight thereafter, the transfer pass groups particle IDs by their X-face interpolation stencils. Nearby GPU threads can then reuse grid data. The solver recomputes actual bin membership from current positions on every substep. The index changes only the order of work. Neither the public buffer nor snapshots are permuted, and `reset` restarts the indexing schedule.
+
 The [demo renderer](demo/renderer.js) binds this buffer directly for small scenes. At 350,000 particles and above, a [visibility pass](demo/visibility.js) records the closest particle center per screen tile. Each tile is small enough for a particle centered in it to cover it completely. A particle is skipped only if its entire footprint is covered by closer particles or lies outside the viewport. A GPU-generated draw count feeds an indirect draw. This leaves the simulation, marker order and particle diameter unchanged. Overlapping markers at equal depth can trade places in the draw order.
 
 ### Numerical method
@@ -114,7 +116,7 @@ The solver models one incompressible liquid in a rectangular tank. It uses a fix
 
 Density correction is intended for well-sampled free-surface liquids with a known rest volume. The demo seeds about 32 markers per full cell. The correction tolerates 4% sampling variation, relaxes larger errors over roughly 0.25 seconds and caps the requested volume change at 6% per substep. Near air, only excess density is corrected so partly filled cells and spray can separate. This feedback can do work and does not enforce exact volume or energy conservation. Zero-duration projections omit the correction. The configured rest volume persists across `reset`.
 
-For `N` particles and `V = (nx+2)(ny+2)(nz+2)` padded cells, persistent GPU storage is approximately `76N + 288V` bytes plus uniforms. This excludes the input array, staging copies and renderer. Setup checks buffer and dispatch limits. The largest individual buffers are `64N` and `192V` bytes. Request sufficient `maxStorageBufferBindingSize` and `maxBufferSize` when creating a device for large scenes. The [demo](demo/calibration.js) filters tiers against the adapter limits before requesting a device. At its maximum density the demo needs about 1.51 GiB for the solver and visible-instance buffer, plus screen-sized resources.
+For `N` particles and `V = (nx+2)(ny+2)(nz+2)` padded cells, persistent GPU storage is approximately `80N + 288V` bytes plus uniforms. This excludes the input array, staging copies and renderer. Setup checks buffer and dispatch limits. The largest individual buffers are `64N` and `192V` bytes. Request sufficient `maxStorageBufferBindingSize` and `maxBufferSize` when creating a device for large scenes. The [demo](demo/calibration.js) filters tiers against the adapter limits before requesting a device. At its maximum density the demo needs about 1.55 GiB for the solver and visible-instance buffer, plus screen-sized resources.
 
 ## Tests and benchmarking
 
@@ -126,7 +128,7 @@ npm test
 npm run bench -- 100000 300000 600000 1000000
 ```
 
-Tests compare GPU transfers, gradients and midpoint updates to a scalar reference, exercise rigid rotation, measure divergence and wall flux, and check symmetry, ceiling release, fast droplets, resting lattices, both signs of density error, dam-break volume, input validation, independent simulations and calibration. The native binding keeps polling after mapped readbacks. The test runner exits after the tests and GPU teardown hooks complete.
+Tests compare GPU transfers, gradients and midpoint updates to a scalar reference, exercise rigid rotation, measure divergence and wall flux, and check symmetry, ceiling release, fast droplets, spatial indexing across resets, resting lattices, both signs of density error, dam-break volume, input validation, independent simulations and calibration. The native binding keeps polling after mapped readbacks. The test runner exits after the tests and GPU teardown hooks complete.
 
 The benchmark warms up the device and reports the median of 12 batches of five steps, waiting for GPU completion at each boundary. Set `ITERATIONS` to vary the number of pressure sweeps. These timings include command submission and GPU simulation work. Use the viewer's frame counter to measure playback with rendering.
 

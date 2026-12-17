@@ -29,6 +29,16 @@ test('staggered scatter, gradient and midpoint advection agree with a scalar ref
     for (let j = 4; j < 16; ++j) particles[i+j] = Math.sin(i + j * 0.51)
   }
   const sim = await setup(t, { size, origin, cellSize, particles, gravity: [0, 0, 0], solverIterations: 0 })
+  await checkTransfer(sim, particles)
+  // Repeat with the spatial index active. Restore the same inputs directly
+  // on the GPU because reset() would restart the indexing schedule.
+  sim.step(0, { substeps: 8 })
+  device.queue.writeBuffer(sim.particleBuffer, 0, particles)
+  await checkTransfer(sim, particles)
+})
+
+async function checkTransfer(sim, particles) {
+  const { size, origin, cellSize } = sim
   const dt = 0.014
   sim.step(dt)
   const grid = await sim.readGrid()
@@ -58,7 +68,7 @@ test('staggered scatter, gradient and midpoint advection agree with a scalar ref
       close(moved[i+a], x[a] + dt * sample(grid, sim, mid, a)[3], 1e-6)
     }
   }
-})
+}
 
 test('APIC reproduces rigid rotation and its full affine matrix in the interior', async t => {
   const affine = [[0, -2, 1], [2, 0, -0.4], [-1, 0.4, 0]]
@@ -309,4 +319,41 @@ test('dam-break bulk volume stays near the seeded volume after the waves return'
   const ratio = full * cellVolume / (sim.count * scene.particleVolume)
   t.diagnostic(`bulk volume / seed volume = ${ratio.toFixed(3)}`)
   assert.ok(Math.abs(1 - ratio) < 0.08)
+})
+
+test('spatial indexing preserves every marker across reindexing, substeps and reset', async t => {
+  // An odd grid, a partial final workgroup, empty bins, and a long chain in
+  // one bin exercise the complete permutation, including its last entry.
+  const markers = Array.from({ length: 5317 }, (_, i) => ({
+    position: i % 3 === 0 ? [8.3, 7.4, 6.7] :
+      [2.3 + (i * 17) % 23, 2.4 + (i * 11) % 15, 2.7 + (i * 7) % 13],
+    radius: (i + 1) * 1e-6
+  }))
+  const seed = packParticles(markers)
+  const sim = await setup(t, {
+    size: [27, 19, 17], cellSize: 1, gravity: [0, -1, 0], particles: seed
+  })
+
+  // All markers should move exactly once per substep with identical gravity.
+  // The unique clearance tags and original positions must stay in input order.
+  async function check(initial) {
+    const dt = 1 / 128
+    for (let batch = 1; batch <= 4; ++batch) {
+      sim.step(5 * dt, { substeps: 5 })
+      const state = await sim.readParticles()
+      const steps = 5 * batch
+      const drop = steps * (steps + 1) * 0.5 * dt * dt
+      for (let i = 0; i < state.length; i += 16) {
+        assert.equal(state[i+3], initial[i+3])
+        close(state[i], initial[i])
+        close(state[i+1], initial[i+1] - drop)
+        close(state[i+2], initial[i+2])
+        close(state[i+11], -steps * dt)
+      }
+    }
+  }
+  await check(seed)
+  const shuffled = packParticles(markers.reverse())
+  sim.reset(shuffled)
+  await check(shuffled)
 })

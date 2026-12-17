@@ -8,6 +8,12 @@ struct Params {
   stride: vec3u, volume: u32,
   omega: f32, volumeRatio: f32,
 }
+// Three one-based next pointers, followed by the stable particle ID for this
+// work slot. Only the next pointers are rebuilt every substep.
+struct BinLink {
+  next: array<u32, 3>,
+  particle: u32,
+}
 struct Particle {
   position: vec3f, radius: f32,
   u: vec4f, v: vec4f, w: vec4f,

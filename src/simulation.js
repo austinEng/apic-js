@@ -110,8 +110,8 @@ function allocate(device, c, buffers) {
   const specs = {
     params: [80, UNIFORM | COPY_DST],
     particles: [count * PARTICLE_STRIDE * 4, STORAGE | COPY_DST | COPY_SRC | VERTEX],
-    heads: [52 * volume, STORAGE | COPY_DST | COPY_SRC],
-    links: [12 * count, STORAGE],
+    heads: [52 * volume + 4, STORAGE | COPY_DST | COPY_SRC],
+    links: [16 * count, STORAGE],
     bins: [3 * 64 * volume, STORAGE],
     velocity: [16 * volume, STORAGE | COPY_SRC],
     scratch: [16 * volume, STORAGE],
@@ -132,6 +132,7 @@ export async function createSimulation(device, options) {
   const config = configuration(device, options, seed)
   const buffers = {}
   const params = uniforms(config)
+  let substepIndex = 0
   let destroyed = false
   const destroy = () => {
     if (destroyed) return
@@ -185,7 +186,7 @@ export async function createSimulation(device, options) {
         device.queue.writeBuffer(buffers.params, 44, params, 11, 1)
       }
       const encoder = device.createCommandEncoder({ label: 'APIC step' })
-      for (let i = 0; i < substeps; ++i) encode(encoder, solverIterations)
+      for (let i = 0; i < substeps; ++i) encode(encoder, solverIterations, substepIndex++)
       device.queue.submit([encoder.finish()])
     },
 
@@ -201,6 +202,7 @@ export async function createSimulation(device, options) {
       const next = prepareSeed(particles)
       validateParticles(next, config)
       uploadSeed(device, buffers.particles, next)
+      substepIndex = 0
     },
 
     readParticles() {
