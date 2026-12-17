@@ -34,6 +34,8 @@ export interface SimulationOptions {
   cellSize: number
   particles: Float32Array | Box
   gravity?: Vec3
+  /** Rest volume per marker in world units cubed. Zero disables density correction (default). */
+  particleVolume?: number
   /** Red-black SOR sweeps per substep. Defaults to 100. */
   solverIterations?: number
 }

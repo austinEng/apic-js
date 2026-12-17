@@ -32,7 +32,7 @@ function validateParticles(seed, { origin, max, count }) {
 
 function configuration(device, options, seed) {
   const { size, cellSize, origin = [0, 0, 0], gravity = [0, -9.81, 0],
-    solverIterations = 100 } = options
+    solverIterations = 100, particleVolume = 0 } = options
   checkVector(size, 'size')
   checkVector(origin, 'origin')
   checkVector(gravity, 'gravity')
@@ -41,6 +41,11 @@ function configuration(device, options, seed) {
   const h = Math.fround(cellSize)
   if (!Number.isFinite(cellSize) || !Number.isFinite(h) || h <= 0) {
     throw new RangeError('cellSize must be positive and representable in float32')
+  }
+  const volumeRatio = Math.fround(particleVolume / h ** 3)
+  if (!Number.isFinite(particleVolume) || particleVolume < 0 || !Number.isFinite(volumeRatio) ||
+      (particleVolume > 0 && volumeRatio === 0)) {
+    throw new RangeError('particleVolume must be nonnegative and representable in grid units')
   }
   const { count } = seed
   integer(count, 'particle count')
@@ -59,7 +64,7 @@ function configuration(device, options, seed) {
   }
   const config = {
     size: Array.from(size), origin: min, cellSize: h, max,
-    gravity: Array.from(gravity), count, volume, stride, solverIterations
+    gravity: Array.from(gravity), count, volume, stride, solverIterations, volumeRatio
   }
   validateParticles(seed, config)
   return config
@@ -75,8 +80,9 @@ function uniforms(config) {
   ints.set([...stride, volume], 12)
   // Conservative SOR parameter for changing free surfaces. A full sweep is
   // one red and one black dispatch. Stay below 2 even on very large grids.
-  const diameter = Math.min(48, Math.max(...size))
+  const diameter = Math.min(96, Math.max(...size))
   data[16] = 2 / (1 + Math.sin(Math.PI / diameter))
+  data[17] = config.volumeRatio
   return data
 }
 

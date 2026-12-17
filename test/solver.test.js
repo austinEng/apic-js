@@ -183,6 +183,8 @@ test('invalid grid, device limits and out-of-bounds inputs fail before submittin
     [{ cellSize: 1e-60 }, /cellSize/],
     [{ origin: [2, 0, 0] }, /outside/],
     [{ gravity: [0, -1e50, 0] }, /gravity/],
+    [{ particleVolume: -1 }, /particleVolume/],
+    [{ particleVolume: Infinity }, /particleVolume/],
     [{ solverIterations: 3.5 }, /solverIterations/]
   ]) await assert.rejects(createSimulation(device, { ...scene, ...overrides }), reason)
   const sim = await setup(t, scene)
@@ -237,4 +239,74 @@ test('four transfer lanes retain every contribution in a crowded bin', async t =
     close(velocity[4*i+a], expected)
     close(velocity[4*(i+stride[a])+a], expected)
   }
+})
+
+test('a fast isolated droplet keeps its falling velocity across empty air', async t => {
+  // At 1/60 s the first midpoint is over six cells away, beyond the four
+  // extrapolation layers. Sampling there used to erase the initial speed.
+  const particles = packParticles([{ position: [0.065, 0.805, 0.065], velocity: [0, -7.2, 0] }])
+  const sim = await setup(t, { size: [12, 100, 12], cellSize: 0.01, particles })
+  let y = particles[1], vy = particles[11]
+  for (let n = 0; n < 4; n++) {
+    sim.step()
+    const data = await sim.readParticles()
+    vy -= 9.81 / 60
+    y += vy / 60
+    close(data[11], vy)
+    close(data[1], y)
+  }
+})
+
+test('density correction leaves a resting lattice and partially filled surface still', async t => {
+  const scene = damBreak(100_000)
+  const sim = await setup(t, { ...scene, gravity: [0, 0, 0] })
+  const initial = await sim.readParticles()
+  for (let i = 0; i < 8; i++) sim.step()
+  const state = await sim.readParticles()
+  let drift = 0
+  for (let i = 0; i < state.length; i += 16) {
+    for (const a of axes) drift = Math.max(drift, Math.abs(state[i+a] - initial[i+a]))
+  }
+  assert.ok(drift < 1e-6, `resting lattice drifted by ${drift}`)
+})
+
+test('pressure corrects both signs of density error only when a rest volume is supplied', async t => {
+  const particles = { min: [2.25, 2.25, 2.25], max: [10, 10, 10], spacing: 0.5 }
+  // Eight particles per cell. The center has exactly full trilinear support.
+  for (const ratio of [0, 0.75, 1, 1.25]) {
+    const sim = await setup(t, {
+      size: [12, 12, 12], cellSize: 1, particles, gravity: [0, 0, 0], particleVolume: ratio / 8
+    })
+    sim.step(0)
+    close(divergence(await sim.readGrid(), 1), 0)
+    sim.step()
+    const { velocity, stride } = await sim.readGrid()
+    const i = dot([6, 6, 6], stride)
+    let div = 0
+    for (const a of axes) div += velocity[4*(i+stride[a])+a] - velocity[4*i+a]
+    const expected = ratio === 0 || ratio === 1 ? 0 : Math.sign(ratio - 1) * 0.84
+    close(div, expected, 1e-4)
+  }
+})
+
+test('dam-break bulk volume stays near the seeded volume after the waves return', async t => {
+  const scene = damBreak(100_000)
+  const sim = await setup(t, scene)
+  for (let i = 0; i < 213; i++) sim.step()
+  const data = await sim.readParticles()
+  const [nx, ny, nz] = sim.size
+  const counts = new Uint32Array(nx * ny * nz)
+  for (let i = 0; i < data.length; i += 16) {
+    const x = Math.floor((data[i] - sim.origin[0]) / sim.cellSize)
+    const y = Math.floor((data[i+1] - sim.origin[1]) / sim.cellSize)
+    const z = Math.floor((data[i+2] - sim.origin[2]) / sim.cellSize)
+    counts[x + nx*(y + ny*z)]++
+  }
+  // Estimate the interface at half the nominal marker density. Counting
+  // every cell with a single spray particle overstates the liquid volume.
+  const cellVolume = sim.cellSize ** 3
+  const full = counts.reduce((n, count) => n + (count * scene.particleVolume >= 0.5 * cellVolume), 0)
+  const ratio = full * cellVolume / (sim.count * scene.particleVolume)
+  t.diagnostic(`bulk volume / seed volume = ${ratio.toFixed(3)}`)
+  assert.ok(Math.abs(1 - ratio) < 0.08)
 })

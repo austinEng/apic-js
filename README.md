@@ -42,6 +42,7 @@ const sim = await createSimulation(device, {
   size: [64, 40, 40],
   cellSize: 0.025,
   particles: seed,
+  particleVolume: seed.spacing ** 3,
   gravity: [0, -9.81, 0],
   solverIterations: 100
 })
@@ -67,6 +68,7 @@ sim.destroy()
 | `cellSize` | Positive edge length of a cubic cell, in world units. |
 | `origin` | Lower corner, default `[0, 0, 0]`. The upper corner is `origin + size * cellSize`. |
 | `particles` | A box descriptor or a nonempty packed `Float32Array` of markers within the domain. |
+| `particleVolume` | Rest volume of one marker in world units cubed. Use `spacing ** 3` for a densely sampled cubic lattice. Defaults to zero, which disables density correction. |
 | `gravity` | Constant acceleration, default `[0, -9.81, 0]`. |
 | `solverIterations` | Full pressure sweeps per substep, default 100. Zero bypasses the pressure correction for diagnostics. |
 
@@ -101,14 +103,16 @@ The implementation follows the [affine particle-in-cell method](https://math.ucd
 
 1. Each marker contributes a trilinearly weighted local velocity `v + C (x_face − x_particle)` on the three staggered face lattices. Integer atomics split each stencil bin into four lists. Four lanes accumulate and reduce their eight mass and momentum contributions in float32, then faces gather neighboring partial sums. Floating-point summation order can vary between runs.
 2. The solver normalizes face momentum, applies gravity and enforces stationary free-slip walls. Cells containing markers are liquid. Air pressure is zero, and solid neighbors are removed from the pressure diagonal.
-3. Red-black successive over-relaxation solves a matrix-free Poisson system. Each color uses a separate dispatch for global synchronization. The pressure gradient corrects the face velocities.
-4. Four layers of extrapolation supply velocities near the free surface. Only faces touching liquid seed the extension. Each marker samples the projected field and its analytical trilinear derivatives at the start of the substep. Midpoint integration advances the position, respecting the wall clearance.
+3. Red-black successive over-relaxation solves a matrix-free Poisson system. Each color uses a separate dispatch for global synchronization. The pressure gradient corrects the face velocities. When `particleVolume` is set, the solver estimates local density from the six trilinear face masses and requests a small divergence to correct drift. Face masses share the extrapolation scratch buffer. The demo uses this option at every resolution.
+4. Four layers of extrapolation supply velocities near the free surface. Only faces touching liquid seed the extension. Each marker samples the projected field and its analytical trilinear derivatives at the start of the substep. Midpoint integration advances the position, respecting the wall clearance. Fast markers take up to eight shorter segments on this grid, targeting at most two cells of travel per segment. When a longer path leaves the liquid, the marker carries its last sampled velocity through the remaining flight. Only the path is subdivided. The solver applies gravity and transfers APIC velocity and gradients once per substep.
 
 `readGrid()` describes the most recent substep's grid **before** particle advection. For zero-based cell `[x, y, z]` compute `i = x + 1 + (y + 1) * stride[1] + (z + 1) * stride[2]`. The extra cell on each side is a halo. `fluid[i]` is the occupancy flag. `pressure[i]` is the pressure impulse scaled by inverse density and cell width, `p * dt / (ρ h)`. `velocity[4*i + a]` is component `a` on the cell's lower face and `velocity[4*(i + stride[a]) + a]` is its upper face. The fourth float holds the three-bit validity mask for extrapolation.
 
 ### Accuracy and resource limits
 
-The solver models one incompressible liquid in a rectangular tank. It uses a fixed number of pressure sweeps and a particle-based free surface. Some divergence, volume drift and energy dissipation are expected. Increase the sweep count for deep or high-resolution grids. Increase substeps when fast particles cross several cells in one step. The solver does not automatically adjust the timestep or reseed particles.
+The solver models one incompressible liquid in a rectangular tank. It uses a fixed number of pressure sweeps and a particle-based free surface. Some divergence, volume drift and energy dissipation are expected. Increase the sweep count for deep or high-resolution grids. Use additional `substeps` for extreme speeds or when the grid itself must change during a step. Each full substep repeats the transfers and pressure solve. The solver never reseeds particles.
+
+Density correction is intended for well-sampled free-surface liquids with a known rest volume. The demo seeds about 32 markers per full cell. The correction tolerates 4% sampling variation, relaxes larger errors over roughly 0.25 seconds and caps the requested volume change at 6% per substep. Near air, only excess density is corrected so partly filled cells and spray can separate. This feedback can do work and does not enforce exact volume or energy conservation. Zero-duration projections omit the correction. The configured rest volume persists across `reset`.
 
 For `N` particles and `V = (nx+2)(ny+2)(nz+2)` padded cells, persistent GPU storage is approximately `76N + 288V` bytes plus uniforms. This excludes the input array, staging copies and renderer. Setup checks buffer and dispatch limits. The largest individual buffers are `64N` and `192V` bytes. Request sufficient `maxStorageBufferBindingSize` and `maxBufferSize` when creating a device for large scenes. The [demo](demo/calibration.js) filters tiers against the adapter limits before requesting a device. At its maximum density the demo needs about 1.51 GiB for the solver and visible-instance buffer, plus screen-sized resources.
 
@@ -122,7 +126,7 @@ npm test
 npm run bench -- 100000 300000 600000 1000000
 ```
 
-Tests compare GPU transfers, gradients and midpoint updates to a scalar reference, exercise rigid rotation, measure divergence and wall flux, and check symmetry, ceiling release, dam-break behavior, input validation, independent simulations and calibration. The native binding keeps polling after mapped readbacks. The test runner exits after the tests and GPU teardown hooks complete.
+Tests compare GPU transfers, gradients and midpoint updates to a scalar reference, exercise rigid rotation, measure divergence and wall flux, and check symmetry, ceiling release, fast droplets, resting lattices, both signs of density error, dam-break volume, input validation, independent simulations and calibration. The native binding keeps polling after mapped readbacks. The test runner exits after the tests and GPU teardown hooks complete.
 
 The benchmark warms up the device and reports the median of 12 batches of five steps, waiting for GPU completion at each boundary. Set `ITERATIONS` to vary the number of pressure sweeps. These timings include command submission and GPU simulation work. Use the viewer's frame counter to measure playback with rendering.
 

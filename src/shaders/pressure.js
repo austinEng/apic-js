@@ -5,6 +5,32 @@ export const pressure = common + /* wgsl */ `
 @group(0) @binding(2) var<storage, read_write> velocity: array<vec4f>;
 @group(0) @binding(3) var<storage, read_write> equation: array<vec2f>;
 @group(0) @binding(4) var<storage, read_write> p: array<f32>;
+@group(0) @binding(5) var<storage, read> faceMass: array<vec4f>;
+
+// Average the six staggered mass samples to estimate density at the center.
+// A positive source asks the projection to expand a compressed region.
+// The pressure equation uses h * divergence, in velocity units.
+fn densitySource(i: u32, c: vec3u) -> f32 {
+  if (sim.volumeRatio == 0.0 || sim.dt == 0.0) { return 0.0; }
+  let s = sim.stride;
+  let hi = vec3f(faceMass[i+1u].x, faceMass[i+s.y].y, faceMass[i+s.z].z);
+  let ratio = dot(faceMass[i].xyz + hi, vec3f(sim.volumeRatio / 6.0));
+  // Ignore small fluctuations from sampling a regular lattice on the MAC grid.
+  let error = ratio - clamp(ratio, 0.96, 1.04);
+  if (error < 0.0) {
+    // A face stencil reaches into the next cell, which can itself be partly
+    // filled. Never pull liquid toward air to compensate for missing samples.
+    for (var a = 0u; a < 3u; a++) {
+      for (var d = 1u; d <= 2u; d++) {
+        if (c[a] > d && cells[i - d*s[a]] == 0u) { return 0.0; }
+        if (c[a] + d <= sim.size[a] && cells[i + d*s[a]] == 0u) { return 0.0; }
+      }
+    }
+  }
+  // Relax over 0.25 seconds, with at most 6% local dilation per substep.
+  let rate = min(4.0, 0.12 / sim.dt);
+  return sim.h * rate * clamp(error, -0.5, 0.5);
+}
 
 @compute @workgroup_size(128)
 fn buildSystem(@builtin(global_invocation_id) gid: vec3u) {
@@ -18,7 +44,7 @@ fn buildSystem(@builtin(global_invocation_id) gid: vec3u) {
   let c = paddedCoord(i);
   let s = sim.stride;
   let hi = vec3f(velocity[i+1u].x, velocity[i+s.y].y, velocity[i+s.z].z);
-  let rhs = dot(velocity[i].xyz - hi, vec3f(1));
+  let rhs = dot(velocity[i].xyz - hi, vec3f(1)) + densitySource(i, c);
   // Pressure is scaled by dt/(rho*h), so the matrix is dimensionless.
   // Solid neighbors remove a diagonal term; air has Dirichlet pressure 0.
   let neighbors = vec3f(c > vec3u(1)) + vec3f(c < sim.size);

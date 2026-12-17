@@ -16,6 +16,7 @@ struct Contributions {
 }
 @group(0) @binding(4) var<storage, read_write> bins: array<Contributions>;
 @group(0) @binding(5) var<storage, read_write> velocity: array<vec4f>;
+@group(0) @binding(6) var<storage, read_write> faceMass: array<vec4f>;
 
 fn insert(id: u32, a: u32, s: Stencil) {
   let head = sim.volume + 4u * (a * sim.volume + cellIndex(s.base)) + (id & 3u);
@@ -113,6 +114,11 @@ fn normalizeGrid(@builtin(global_invocation_id) gid: vec3u) {
     if (all(c > vec3u(0)) && dot(high, vec3u(1)) == 1u) {
       let neighbor = i - dot(high, sim.stride);
       mask = atomicLoad(&heads[neighbor]) * dot(high, vec3u(1, 2, 4));
+      if (sim.volumeRatio > 0.0 && mask != 0u) {
+        // Only the normal component of a high-wall halo face is read.
+        let axis = dot(high, vec3u(0, 1, 2));
+        faceMass[i] = vec4f(2.0 * collect(i + axis * sim.volume).x);
+      }
     }
     velocity[i] = vec4f(0, 0, 0, f32(mask));
     return;
@@ -129,6 +135,11 @@ fn normalizeGrid(@builtin(global_invocation_id) gid: vec3u) {
   let y = collect(i + sim.volume);
   let z = collect(i + 2u * sim.volume);
   let mass = vec3f(x.x, y.x, z.x);
+  if (sim.volumeRatio > 0.0) {
+    // A wall truncates the normal basis function to half its support.
+    // Mirror the missing half for density estimation only.
+    faceMass[i] = vec4f(select(mass, 2.0 * mass, c == vec3u(1)), 0);
+  }
   let v = vec3f(x.y, y.y, z.y) / max(mass, vec3f(1e-20));
   // The outside halo supplies high wall faces. Lower wall faces live in
   // the first interior cells. A static free-slip wall has no normal flux.

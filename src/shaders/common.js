@@ -6,7 +6,7 @@ struct Params {
   origin: vec3f, h: f32,
   gravity: vec3f, dt: f32,
   stride: vec3u, volume: u32,
-  omega: f32,
+  omega: f32, volumeRatio: f32,
 }
 struct Particle {
   position: vec3f, radius: f32,
